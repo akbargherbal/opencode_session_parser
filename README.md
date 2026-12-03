@@ -20,6 +20,13 @@ python3 parse_opencode_session.py session.json -o out
 python3 parse_opencode_session.py session.json -o out \
     --skill-dir ./skills/my-skill
 
+# Estimate cost with a price table (see prices.example.json)
+python3 parse_opencode_session.py session.json -o out --pricing prices.json
+
+# Override how reasoning tokens are billed
+python3 parse_opencode_session.py session.json -o out --pricing prices.json \
+    --reasoning-policy included_in_output
+
 # Inspect structure only, write nothing
 python3 parse_opencode_session.py session.json --probe
 
@@ -29,18 +36,35 @@ python3 parse_opencode_session.py --selftest
 
 Run `python3 parse_opencode_session.py --help` for all options.
 
+## Running the tests
+
+The test suite uses only the standard library and `unittest`. Sample-dependent
+tests read exports from two environment variables and skip cleanly when they are
+unset:
+
+```bash
+export OPENCODE_SAMPLE_A=/path/to/sample_a.json
+export OPENCODE_SAMPLE_B=/path/to/sample_b.json
+python3 -m unittest discover -s tests -t . -v
+```
+
+The samples are never copied into the repository. `tests/make_expectations.py`
+regenerates the numbers-only expectations file for different samples.
+
 ## Outputs
 
 | Path | Contents |
 |---|---|
 | `timeline.md` | Event-by-event narrative grouped into phases; bounded previews |
 | `events.jsonl` | One JSON object per event (one line each) |
-| `stats.json` | Counts, tokens, cost, timing, phases, detectors, skill analysis |
-| `report.md` | Generic automated report answering seven analysis questions |
+| `stats.json` | Counts, tokens, recorded and estimated cost, attribution, waste, findings, timing, phases, detectors, skill analysis |
+| `report.md` | Generic automated report: key findings, seven numbered analysis sections, and cost attribution |
 | `blobs/*.txt` | Full command/input/output/error for selected important events |
 
 `events.jsonl` is the main file for scripting. Every other artifact cites the
-same stable 0-based `index` values.
+same stable 0-based `index` values. See
+[`docs/PARSER_README.md`](docs/PARSER_README.md) for the full field reference,
+including the pricing file schema and cost estimation.
 
 ## What counts as an event
 
@@ -70,6 +94,8 @@ sums work; they are not duplicated usage.
 | `--max-chars` | `400` | max characters per bounded preview |
 | `--probe` | off | print structure and exit |
 | `--skill-dir` | none | enable skill-aware detectors |
+| `--pricing` | `prices.json` if present | price table for cost estimation |
+| `--reasoning-policy` | file value (`as_output`) | override how reasoning tokens are billed |
 | `--no-redact` | off | disable secret redaction |
 | `--selftest` | off | run the built-in synthetic test |
 | `--quiet` | off | suppress progress output |
@@ -100,6 +126,8 @@ The core detectors use no skill knowledge:
 - **Large outputs** — the biggest tool outputs by character count.
 - **Token/cost/timing** — per message, per phase, and session totals, with both
   session-reported and computed values.
+- **Findings** — prioritised plain-English warnings for waste, repeated reads,
+  retries, low cache reuse, expensive outputs and unpriced models.
 
 ## Skill-aware mode (`--skill-dir`)
 
@@ -178,6 +206,9 @@ Note: `blobs/` can contain full user text and tool output. Treat it as sensitive
   traced unless they use a recognizable pattern.
 - Token sums depend on what the export recorded; missing fields become 0.
 - Skill phase boundaries are inferred and approximate.
+- Cost attribution and its findings are estimates. Context cost can be overstated
+  when old tool outputs were pruned or compacted, and the retry heuristic counts
+  the next tool call after an error whether or not it is really a retry.
 - Blob selection is heuristic. If a needed artifact is missing, re-read the
   original export or raise `--max-chars`.
 - The generated `report.md` is generic. Curated, session-specific analysis

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "updated": "2026-01-01",
+  "unit": "usd_per_1m_tokens",
+  "reasoning_policy": "as_output",
+  "models": {
+    "test/alpha": {
+      "input": 3,
+      "output": 15,
+      "cache_read": 0.3,
+      "cache_write": 3.75
+    },
+    "test/beta": {
+      "input": 1,
+      "output": 4,
+      "cache_read": 0.1,
+      "cache_write": 1
+    }
+  },
+  "aliases": {
+    "alpha-latest": "test/alpha"
+  }
+}

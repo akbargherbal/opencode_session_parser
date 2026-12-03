@@ -1,0 +1,86 @@
+{
+  "sample_a": {
+    "assistant_tokens": {
+      "cache_read": 5817088,
+      "cache_write": 0,
+      "input": 156785,
+      "output": 13825,
+      "reasoning": 45630
+    },
+    "errors": 0,
+    "event_count": 123,
+    "loop_groups": 2,
+    "message_count": 59,
+    "model_ids": [
+      "deepseek-v4.1-flash-free"
+    ],
+    "per_model_tokens": {
+      "deepseek-v4.1-flash-free": {
+        "cache_read": 5817088,
+        "cache_write": 0,
+        "input": 156785,
+        "messages": 57,
+        "output": 13825,
+        "reasoning": 45630
+      }
+    },
+    "phase_count": 3,
+    "phase_names": [
+      "exploration",
+      "working",
+      "final_answer"
+    ],
+    "recorded_cost_total": 0.0,
+    "retry_after_error": 0,
+    "tokens": {
+      "cache_read": 5817088,
+      "cache_write": 0,
+      "input": 156785,
+      "output": 13825,
+      "reasoning": 45630
+    },
+    "tool_calls": 68
+  },
+  "sample_b": {
+    "assistant_tokens": {
+      "cache_read": 6730240,
+      "cache_write": 0,
+      "input": 208058,
+      "output": 16864,
+      "reasoning": 74635
+    },
+    "errors": 2,
+    "event_count": 134,
+    "loop_groups": 8,
+    "message_count": 76,
+    "model_ids": [
+      "deepseek-v4.1-flash-free"
+    ],
+    "per_model_tokens": {
+      "deepseek-v4.1-flash-free": {
+        "cache_read": 6730240,
+        "cache_write": 0,
+        "input": 208058,
+        "messages": 73,
+        "output": 16864,
+        "reasoning": 74635
+      }
+    },
+    "phase_count": 3,
+    "phase_names": [
+      "exploration",
+      "working",
+      "final_answer"
+    ],
+    "recorded_cost_total": 0.0,
+    "retry_after_error": 2,
+    "tokens": {
+      "cache_read": 6817152,
+      "cache_write": 0,
+      "input": 208682,
+      "output": 18856,
+      "reasoning": 74635
+    },
+    "tool_calls": 81
+  }
+}
