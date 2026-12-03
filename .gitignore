@@ -10,5 +10,7 @@ __pycache__/
 node_modules/
 .venv/
 
-
-local_workspace
+local_workspace/
+out/
+prices.json
+*.session.json

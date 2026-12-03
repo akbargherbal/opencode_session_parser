@@ -29,6 +29,21 @@ python3 parse_opencode_session.py --selftest
 
 Run `python3 parse_opencode_session.py --help` for all options.
 
+## Running the tests
+
+The test suite uses only the standard library and `unittest`. Sample-dependent
+tests read exports from two environment variables and skip cleanly when they are
+unset:
+
+```bash
+export OPENCODE_SAMPLE_A=/path/to/sample_a.json
+export OPENCODE_SAMPLE_B=/path/to/sample_b.json
+python3 -m unittest discover -s tests -t . -v
+```
+
+The samples are never copied into the repository. `tests/make_expectations.py`
+regenerates the numbers-only expectations file for different samples.
+
 ## Outputs
 
 | Path | Contents |
