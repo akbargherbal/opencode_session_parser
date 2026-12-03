@@ -7,7 +7,7 @@ Branch: `cost-analysis`. Baseline script fingerprint verified before changes.
 |---|---|---|---|---|---|---|
 | 0 | done | 2026-12-03 | efb3cdc | `phase-0-complete` | 4 pass | Orientation, samples probed, test scaffolding |
 | 1 | done | 2026-12-03 | 87905ed | `phase-1-complete` | 34 pass | Pricing model, cost estimation, docs |
-| 2 | not started | — | — | — | — | Cost attribution and waste |
+| 2 | done | 2026-12-03 | see phase commit | `phase-2-complete` | 48 pass | Cost attribution, waste, reasoning-heavy detection |
 | 3 | not started | — | — | — | — | Findings |
 | 4 | not started | — | — | — | — | Docs, hardening, release |
 
@@ -57,3 +57,24 @@ neither stop condition applies.
    while remaining in the legacy token totals. That is intentional.
 5. **Open questions:** none blocking. The user may want `prices.json` to be
    discovered by an environment variable as well; not implemented.
+
+### Phase 2
+
+1. **What changed:** added `_tool_context_weight` and `apply_attribution`
+   (generation split by tool-input size, context carry via a suffix sum, O(n)),
+   wired it into `run`, added `stats.cost_by_tool`, `cost_drivers`, `waste`,
+   `reasoning_heavy_messages`, and the `est_cost_attributed` event field;
+   added report section "Cost attribution (estimate)"; added
+   `tests/test_attribution.py`; documented the model and caveats in
+   `docs/PARSER_README.md`.
+2. **Tests:** 14 added (48 total), all passing with both samples. The baseline
+   performance comparison passes; the 5,000-message / 20,000-tool-event fixture
+   finishes in roughly 2 seconds.
+3. **Sample results:** A estimated `$3.107306`, waste `$0.007668` (0.25%);
+   B estimated `$4.015731`, waste `$0.199093` (4.96%). Cost-by-tool totals and
+   event-level attribution both reconcile to the estimate.
+4. **Surprises or deviations:** context carry dominates (A 36.7%, B 38.6% in
+   `(base context)`), and large reads/writes drive most of the cost. `write`
+   events can have high generation cost because output tokens for a tool call
+   are attached to the message that emitted it. No deviation from the plan.
+5. **Open questions:** none blocking.

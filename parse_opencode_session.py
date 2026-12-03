@@ -38,6 +38,11 @@ ASSISTANT_ROLES = ("assistant", "ai", "model")
 REASONING_POLICIES = ("as_output", "included_in_output")
 PRICE_UNIT = "usd_per_1m_tokens"
 CHARS_PER_TOKEN = 4  # Phase 2: rough context-size estimate for tool outputs
+REASONING_HEAVY_SHARE = 0.8
+REASONING_HEAVY_TOKENS = 2000
+REASONING_HEAVY_VISIBLE_CHARS = 400
+GEN_ONLY_BUCKET = "(no tool: text/reasoning)"
+BASE_CONTEXT_BUCKET = "(base context)"
 
 # ---------------------------------------------------------------------------
 # small utilities
@@ -745,6 +750,263 @@ def apply_pricing(message_records: list[dict], events: list[dict],
         "cache_messages": len(assistant),
     })
     return ctx
+
+
+def _tool_context_weight(ev: dict) -> int:
+    """Estimated tokens a tool output occupies in later context."""
+    chars = int(ev.get("output_chars") or 0)
+    return (chars + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def apply_attribution(message_records: list[dict], events: list[dict],
+                      loops: list[dict], retries: list[dict],
+                      pricing_ctx: Optional[dict],
+                      do_redact: bool = True) -> dict:
+    """Attribute estimated cost to tool events, loops and retries.
+
+    Cost of one message = generation (output + reasoning) + context (input +
+    cache read + cache write).  Generation is split across that message's tool
+    calls by tool-input size; context is split across earlier tool outputs by
+    their estimated context weight.
+
+    The context carry is computed with a suffix sum: each event's charge is
+    ``w_i * sum(ctx_cost(m) / W_m for later messages m)``.  Walking messages in
+    reverse maintains that sum in O(1) per message, so the whole pass is O(n)
+    instead of a messages-by-events double loop.
+    """
+    result = {
+        "supplied": False,
+        "cost_by_tool": {},
+        "cost_drivers": [],
+        "waste": {
+            "event_count": 0,
+            "attributed_cost": 0.0,
+            "share_of_session": 0.0,
+            "event_indices": [],
+            "loops": {"event_count": 0, "attributed_cost": 0.0},
+            "retries": {"event_count": 0, "attributed_cost": 0.0},
+            "both": {"event_count": 0, "attributed_cost": 0.0},
+            "skipped_unpriced_messages": 0,
+        },
+        "reasoning_heavy_messages": [],
+    }
+    tool_events = [e for e in events if e.get("event_type") == "tool"]
+    for ev in tool_events:
+        ev["est_cost_attributed"] = 0.0
+
+    total = (pricing_ctx or {}).get("estimated_total")
+    if not pricing_ctx or not pricing_ctx.get("supplied") or total is None:
+        return result
+
+    result["supplied"] = True
+    assistant = [m for m in message_records
+                 if m.get("role") in ASSISTANT_ROLES]
+    priced = [m for m in assistant if m.get("est_cost") is not None]
+    priced_indices = {m["message_index"] for m in priced}
+    event_by_index = {e["index"]: e for e in tool_events}
+
+    # Weight of each tool output, grouped by the message that produced it.
+    weight_by_message: dict[int, int] = collections.defaultdict(int)
+    for ev in tool_events:
+        weight_by_message[int(ev.get("message_index") or 0)] += \
+            _tool_context_weight(ev)
+
+    # Prefix sum: total output weight produced by messages before message i.
+    max_index = max((int(m.get("message_index") or 0) for m in message_records),
+                    default=-1)
+    prefix = [0] * (max_index + 2)
+    running = 0
+    for m in message_records:
+        mi = int(m.get("message_index") or 0)
+        prefix[mi] = running
+        running += weight_by_message.get(mi, 0)
+    if max_index + 1 < len(prefix):
+        prefix[max_index + 1] = running
+
+    def ctx_of(mrec: dict) -> float:
+        parts = mrec.get("est_cost_parts") or {}
+        return sum(float(parts.get(k) or 0.0)
+                   for k in ("input", "cache_read", "cache_write"))
+
+    def gen_of(mrec: dict) -> float:
+        parts = mrec.get("est_cost_parts") or {}
+        return sum(float(parts.get(k) or 0.0)
+                   for k in ("output", "reasoning"))
+
+    # Suffix pass: factor_after[j] = sum of ctx_cost/W over priced assistant
+    # messages later than message j.
+    factor_after: dict[int, float] = {}
+    ctx_share_by_message: dict[int, float] = {}
+    for mrec in priced:
+        mi = int(mrec.get("message_index") or 0)
+        ctx_tokens = (int(mrec["tokens"].get("input") or 0) +
+                      int(mrec["tokens"].get("cache_read") or 0) +
+                      int(mrec["tokens"].get("cache_write") or 0))
+        w_total = prefix[mi] if mi < len(prefix) else 0
+        denominator = max(ctx_tokens, w_total)
+        ctx_share_by_message[mi] = (ctx_of(mrec) / denominator
+                                    if denominator else 0.0)
+    running_share = 0.0
+    for mrec in reversed(message_records):
+        mi = int(mrec.get("message_index") or 0)
+        factor_after[mi] = running_share
+        if mi in priced_indices:
+            running_share += ctx_share_by_message.get(mi, 0.0)
+
+    by_tool: dict[str, dict] = {}
+    for ev in tool_events:
+        name = str(ev.get("tool_name") or "unknown")
+        entry = by_tool.setdefault(name, {
+            "calls": 0, "gen_cost": 0.0, "ctx_cost": 0.0,
+            "total": 0.0, "share_of_session": 0.0,
+        })
+        entry["calls"] += 1
+
+    base_context = 0.0
+    gen_only = 0.0
+    for mrec in priced:
+        mi = int(mrec.get("message_index") or 0)
+        tool_indices = [i for i in mrec.get("event_indices") or []
+                        if i in event_by_index]
+        gen = gen_of(mrec)
+        if tool_indices:
+            weights = [max(1, int(event_by_index[i].get("input_chars") or 0))
+                       for i in tool_indices]
+            weight_sum = sum(weights)
+            for idx, weight in zip(tool_indices, weights):
+                share = gen * weight / weight_sum
+                ev = event_by_index[idx]
+                name = str(ev.get("tool_name") or "unknown")
+                by_tool[name]["gen_cost"] += share
+                ev["est_cost_attributed"] += share
+        else:
+            gen_only += gen
+
+        ctx = ctx_of(mrec)
+        ctx_tokens = (int(mrec["tokens"].get("input") or 0) +
+                      int(mrec["tokens"].get("cache_read") or 0) +
+                      int(mrec["tokens"].get("cache_write") or 0))
+        w_total = prefix[mi] if mi < len(prefix) else 0
+        denominator = max(ctx_tokens, w_total)
+        carry = ctx * (w_total / denominator) if denominator else 0.0
+        base_context += max(0.0, ctx - carry)
+
+    # Charge context carry to every earlier tool event via the suffix factor.
+    for ev in tool_events:
+        mi = int(ev.get("message_index") or 0)
+        charge = _tool_context_weight(ev) * factor_after.get(mi, 0.0)
+        if charge:
+            name = str(ev.get("tool_name") or "unknown")
+            by_tool[name]["ctx_cost"] += charge
+            ev["est_cost_attributed"] += charge
+
+    by_tool[GEN_ONLY_BUCKET] = {
+        "calls": 0, "gen_cost": gen_only, "ctx_cost": 0.0,
+        "total": gen_only, "share_of_session": 0.0,
+    }
+    by_tool[BASE_CONTEXT_BUCKET] = {
+        "calls": 0, "gen_cost": 0.0, "ctx_cost": base_context,
+        "total": base_context, "share_of_session": 0.0,
+    }
+    for entry in by_tool.values():
+        entry["total"] = entry["gen_cost"] + entry["ctx_cost"]
+        entry["share_of_session"] = (entry["total"] / total) if total else 0.0
+
+    drivers = []
+    ranked = sorted(tool_events,
+                    key=lambda e: e.get("est_cost_attributed") or 0.0,
+                    reverse=True)
+    for ev in ranked[:10]:
+        preview = ev.get("command") or ev.get("input") or ""
+        drivers.append({
+            "event_index": ev["index"],
+            "tool_name": ev.get("tool_name"),
+            "output_chars": ev.get("output_chars"),
+            "gen_cost": 0.0,
+            "ctx_cost": 0.0,
+            "total": ev.get("est_cost_attributed") or 0.0,
+            "preview": one_line(redact_text(str(preview), do_redact), 120),
+        })
+    # Fill per-event generation/context split exactly.
+    gen_by_event: dict[int, float] = collections.defaultdict(float)
+    ctx_by_event: dict[int, float] = collections.defaultdict(float)
+    for mrec in priced:
+        tool_indices = [i for i in mrec.get("event_indices") or []
+                        if i in event_by_index]
+        if not tool_indices:
+            continue
+        weights = [max(1, int(event_by_index[i].get("input_chars") or 0))
+                   for i in tool_indices]
+        weight_sum = sum(weights)
+        gen = gen_of(mrec)
+        for idx, weight in zip(tool_indices, weights):
+            gen_by_event[idx] += gen * weight / weight_sum
+    for ev in tool_events:
+        mi = int(ev.get("message_index") or 0)
+        ctx_by_event[ev["index"]] += (_tool_context_weight(ev) *
+                                      factor_after.get(mi, 0.0))
+    for driver in drivers:
+        idx = driver["event_index"]
+        driver["gen_cost"] = gen_by_event.get(idx, 0.0)
+        driver["ctx_cost"] = ctx_by_event.get(idx, 0.0)
+
+    loop_set: set[int] = set()
+    for group in loops or []:
+        loop_set.update(int(i) for i in (group.get("event_indices") or [])[1:])
+    retry_set = {int(r["next_event_index"]) for r in retries or []
+                 if r.get("next_event_index") is not None}
+    union = loop_set | retry_set
+    union = {i for i in union if i in event_by_index}
+    loop_set &= event_by_index.keys()
+    retry_set &= event_by_index.keys()
+
+    def cost_of(indices: set[int]) -> float:
+        return sum(float(event_by_index[i].get("est_cost_attributed") or 0.0)
+                   for i in indices)
+
+    waste_cost = cost_of(union)
+    result["cost_by_tool"] = by_tool
+    result["cost_drivers"] = drivers
+    result["waste"] = {
+        "event_count": len(union),
+        "attributed_cost": waste_cost,
+        "share_of_session": (waste_cost / total) if total else 0.0,
+        "event_indices": sorted(union),
+        "loops": {"event_count": len(loop_set),
+                  "attributed_cost": cost_of(loop_set)},
+        "retries": {"event_count": len(retry_set),
+                    "attributed_cost": cost_of(retry_set)},
+        "both": {"event_count": len(loop_set & retry_set),
+                 "attributed_cost": cost_of(loop_set & retry_set)},
+        "skipped_unpriced_messages": pricing_ctx.get("skipped_messages", 0),
+    }
+
+    heavy = []
+    for mrec in assistant:
+        tokens = mrec.get("tokens") or {}
+        reasoning = int(tokens.get("reasoning") or 0)
+        output = int(tokens.get("output") or 0)
+        generation = reasoning + output
+        share = (reasoning / generation) if generation else 0.0
+        visible = int(mrec.get("text_chars") or 0)
+        for idx in mrec.get("event_indices") or []:
+            ev = events[idx] if 0 <= idx < len(events) else {}
+            if ev.get("event_type") == "tool":
+                visible += int(ev.get("input_chars") or 0)
+        if (share >= REASONING_HEAVY_SHARE and
+                reasoning >= REASONING_HEAVY_TOKENS and
+                visible < REASONING_HEAVY_VISIBLE_CHARS):
+            heavy.append({
+                "message_index": mrec["message_index"],
+                "reasoning_tokens": reasoning,
+                "output_tokens": output,
+                "generation_tokens": generation,
+                "reasoning_share": share,
+                "visible_chars": visible,
+                "est_cost": mrec.get("est_cost"),
+            })
+    result["reasoning_heavy_messages"] = heavy
+    return result
 
 
 def tool_status(part: dict, state: dict) -> str:
@@ -2555,6 +2817,75 @@ def build_report(stats: dict, events: list[dict], phases: list[dict],
                 for a in pricing["assumptions"][:10]))
         L.append("")
 
+    L.append("## Cost attribution (estimate)")
+    L.append("")
+    cost_by_tool = stats.get("cost_by_tool") or {}
+    pricing = (stats.get("cost") or {}).get("pricing") or {}
+    if not pricing.get("supplied") or not cost_by_tool:
+        L.append("_No pricing supplied; cost attribution skipped._")
+        L.append("")
+    else:
+        L.append("_Attribution is an estimate. Context cost can be overstated when "
+                 "OpenCode pruned or compacted old tool outputs, because the model "
+                 "only sees what stayed in context. `est_cost_message` is repeated "
+                 "per event and must not be summed; `est_cost_attributed` is the "
+                 "event-level share._")
+        L.append("")
+        real_tools = [(name, entry) for name, entry in cost_by_tool.items()
+                      if name not in (GEN_ONLY_BUCKET, BASE_CONTEXT_BUCKET)]
+        real_tools.sort(key=lambda kv: kv[1].get("total") or 0, reverse=True)
+        L.append("Cost by tool (top 12):")
+        L.append("")
+        L.append("| Tool | Calls | Generation | Context | Total | Share |")
+        L.append("|---|---|---|---|---|---|")
+        for name, entry in real_tools[:12]:
+            L.append(f"| `{_cell(name, 40)}` | {entry.get('calls', 0)} | "
+                     f"{_fmt_usd(entry.get('gen_cost'))} | "
+                     f"{_fmt_usd(entry.get('ctx_cost'))} | "
+                     f"{_fmt_usd(entry.get('total'))} | "
+                     f"{entry.get('share_of_session', 0.0):.2%} |")
+        L.append("")
+        for name in (GEN_ONLY_BUCKET, BASE_CONTEXT_BUCKET):
+            entry = cost_by_tool.get(name) or {}
+            L.append(f"- {name}: {_fmt_usd(entry.get('total'))} "
+                     f"({entry.get('share_of_session', 0.0):.2%})")
+        L.append("")
+
+        drivers = stats.get("cost_drivers") or []
+        if drivers:
+            L.append("Top cost-driving tool events:")
+            L.append("")
+            L.append("| Event | Tool | Output chars | Generation | Context | Total | Preview |")
+            L.append("|---|---|---|---|---|---|---|")
+            for d in drivers[:10]:
+                L.append(f"| {d['event_index']} | `{_cell(d.get('tool_name'), 30)}` | "
+                         f"{human_int(d.get('output_chars'))} | "
+                         f"{_fmt_usd(d.get('gen_cost'))} | "
+                         f"{_fmt_usd(d.get('ctx_cost'))} | "
+                         f"{_fmt_usd(d.get('total'))} | "
+                         f"{_cell(d.get('preview'), 60)} |")
+            L.append("")
+
+        waste = stats.get("waste") or {}
+        L.append(f"- Waste: {waste.get('event_count', 0)} events, "
+                 f"{_fmt_usd(waste.get('attributed_cost'))} "
+                 f"({waste.get('share_of_session', 0.0):.2%} of estimated cost).")
+        L.append(f"  - loop repeats: {waste.get('loops', {}).get('event_count', 0)} events, "
+                 f"{_fmt_usd(waste.get('loops', {}).get('attributed_cost'))}")
+        L.append(f"  - retry-after-error: {waste.get('retries', {}).get('event_count', 0)} events, "
+                 f"{_fmt_usd(waste.get('retries', {}).get('attributed_cost'))}")
+        L.append(f"  - in both: {waste.get('both', {}).get('event_count', 0)} events, "
+                 f"{_fmt_usd(waste.get('both', {}).get('attributed_cost'))}")
+        heavy = stats.get("reasoning_heavy_messages") or []
+        if heavy:
+            L.append("- Reasoning-heavy messages: " + ", ".join(
+                f"[{m['message_index']}] ({human_int(m['reasoning_tokens'])} "
+                f"reasoning tokens, {_fmt_usd(m.get('est_cost'))})"
+                for m in heavy[:10]))
+        else:
+            L.append("- Reasoning-heavy messages: none above the thresholds.")
+        L.append("")
+
     L.append("## 5. Friction and failures")
     L.append("")
     L.append(f"- Recorded errors: {len(stats.get('errors') or [])}")
@@ -2656,6 +2987,12 @@ def run(path: str, out_dir: str, max_chars: int = DEFAULT_MAX_CHARS,
     stats = build_stats(info, fmt, parsed, reads, writes, shells, loops, retries,
                         large, top_msgs, skill_analysis, phases, pstats,
                         pricing_ctx=pricing_ctx)
+    attribution = apply_attribution(parsed["message_records"], events, loops,
+                                    retries, pricing_ctx, do_redact)
+    stats["cost_by_tool"] = attribution["cost_by_tool"]
+    stats["cost_drivers"] = attribution["cost_drivers"]
+    stats["waste"] = attribution["waste"]
+    stats["reasoning_heavy_messages"] = attribution["reasoning_heavy_messages"]
     stats["blobs"] = blob_manifest
     stats["phases"] = pstats
 

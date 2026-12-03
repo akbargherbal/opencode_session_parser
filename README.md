@@ -53,7 +53,7 @@ regenerates the numbers-only expectations file for different samples.
 |---|---|
 | `timeline.md` | Event-by-event narrative grouped into phases; bounded previews |
 | `events.jsonl` | One JSON object per event (one line each) |
-| `stats.json` | Counts, tokens, recorded and estimated cost, timing, phases, detectors, skill analysis |
+| `stats.json` | Counts, tokens, recorded and estimated cost, attribution, waste, timing, phases, detectors, skill analysis |
 | `report.md` | Generic automated report answering seven analysis questions |
 | `blobs/*.txt` | Full command/input/output/error for selected important events |
 

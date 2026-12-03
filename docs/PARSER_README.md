@@ -149,3 +149,72 @@ messages by index. If drift is consistently above 15%, the report hints that the
 `reasoning_policy` may be wrong.
 
 Cache metrics live under `stats.cache` and are also printed in report section 4.
+
+## Cost attribution and waste
+
+Attribution answers "which tool calls cost the money, and how much was wasted on
+loops and retries?". It needs a priced session; unpriced messages are skipped and
+the skipped count is reported in `stats.waste.skipped_unpriced_messages`.
+
+### Model
+
+For each priced assistant message, the estimate is split into:
+
+- **generation cost** — output plus reasoning tokens;
+- **context cost** — input plus cache-read plus cache-write tokens, i.e. the
+  context re-read for this call.
+
+**Generation** is split across that message's tool events in proportion to each
+event's tool-input size in characters (minimum weight 1). A message with no tool
+events sends its generation cost to the pseudo-bucket
+`(no tool: text/reasoning)`.
+
+**Context** is carried by earlier tool outputs. Each earlier tool event `i` has
+an estimated size `w_i = ceil(output_chars_i / 4)` tokens and stays in context
+for later assistant messages. For message `m`, let
+`W_m = max(context_tokens_m, sum of w_i over earlier events)`. Event `i` is
+charged `ctx_cost(m) * w_i / W_m` for every later message `m`; the remainder goes
+to `(base context)` (system prompt, user messages, reasoning, and so on).
+
+The per-event carry uses a suffix sum: each event is charged
+`w_i * sum(ctx_cost(m) / W_m for later messages m)`, maintained in one reverse
+pass. The implementation is O(n), not a messages-by-events double loop.
+
+### Heuristic caveat
+
+Attribution is an **estimate**. Context cost can be overstated if OpenCode pruned
+or compacted old tool outputs, because the model only sees what stayed in context.
+The report labels the section accordingly.
+
+### Double-count warning
+
+Two different fields exist and must not be confused:
+
+- `events[].est_cost_message` — the **message-level** estimate copied onto every
+  event of that message. Summing it over events multiplies the cost. Never sum it.
+- `events[].est_cost_attributed` — the **event-level** share from attribution.
+  Summed over tool events it equals the real-tool totals in `cost_by_tool`; it
+  does **not** include the two pseudo-buckets or base context.
+
+Roll up from `message_records`, `stats.cost`, or `stats.cost_by_tool`, never from
+`est_cost_message`.
+
+### New `stats.json` keys
+
+| Key | Meaning |
+|---|---|
+| `cost_by_tool` | per tool name: `calls`, `gen_cost`, `ctx_cost`, `total`, `share_of_session`; includes `(no tool: text/reasoning)` and `(base context)` |
+| `cost_drivers` | top 10 tool events by attributed cost: `event_index`, `tool_name`, `output_chars`, `gen_cost`, `ctx_cost`, `total`, redacted `preview` |
+| `waste` | `event_count`, `attributed_cost`, `share_of_session`, `event_indices`, plus `loops`, `retries` and `both` breakdowns and `skipped_unpriced_messages` |
+| `reasoning_heavy_messages` | assistant messages where reasoning is at least 80% of generation tokens, reasoning is at least 2,000 tokens, and visible text plus tool input is under 400 chars |
+
+Waste is the union of:
+
+- repeated calls inside loop groups: for every group from `detect_loops`, all
+  event indices except that group's first call;
+- the next tool call after an error, from `detect_retries`.
+
+The retry heuristic takes the next tool call after a failed one whether or not it
+is really a retry. Loop and retry sets may overlap; the union is counted once and
+the `both` breakdown reports the overlap.
+
