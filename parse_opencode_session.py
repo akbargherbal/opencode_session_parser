@@ -31,7 +31,7 @@ import traceback
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.1.0"
 DEFAULT_MAX_CHARS = 400
 
 ASSISTANT_ROLES = ("assistant", "ai", "model")
@@ -1959,7 +1959,8 @@ def paths_from_patch(text: str) -> list[str]:
     return sorted(set(out))
 
 
-def detect_files(events: list[dict], full_store: dict) -> tuple[list[dict], list[dict]]:
+def detect_files(events: list[dict], full_store: dict,
+                 do_redact: bool = True) -> tuple[list[dict], list[dict]]:
     reads: list[dict] = []
     writes: list[dict] = []
     seen_r = set()
@@ -1973,8 +1974,9 @@ def detect_files(events: list[dict], full_store: dict) -> tuple[list[dict], list
         if key in seen_r:
             return
         seen_r.add(key)
-        reads.append({"event_index": idx, "path": p, "via": via})
-        events[idx].setdefault("files_read", []).append(p)
+        safe = redact_text(p, do_redact)
+        reads.append({"event_index": idx, "path": safe, "via": via})
+        events[idx].setdefault("files_read", []).append(safe)
 
     def add_write(idx: int, path: str, via: str) -> None:
         p = _clean_path(path)
@@ -1984,8 +1986,9 @@ def detect_files(events: list[dict], full_store: dict) -> tuple[list[dict], list
         if key in seen_w:
             return
         seen_w.add(key)
-        writes.append({"event_index": idx, "path": p, "via": via})
-        events[idx].setdefault("files_written", []).append(p)
+        safe = redact_text(p, do_redact)
+        writes.append({"event_index": idx, "path": safe, "via": via})
+        events[idx].setdefault("files_written", []).append(safe)
 
     for ev in events:
         idx = ev["index"]
@@ -3323,7 +3326,7 @@ def run(path: str, out_dir: str, max_chars: int = DEFAULT_MAX_CHARS,
     pricing_ctx = apply_pricing(parsed["message_records"], events, pricing,
                                 reasoning_policy)
 
-    reads, writes = detect_files(events, full_store)
+    reads, writes = detect_files(events, full_store, do_redact)
     shells = detect_shell_commands(events, full_store)
     loops = detect_loops(events, full_store)
     retries = detect_retries(events, parsed["errors"], full_store)
@@ -3388,6 +3391,17 @@ def make_selftest_export() -> dict:
                         "cache": {"read": 10, "write": 0}},
             "time": {"created": 1700000000000, "completed": 1700000060000},
         },
+        "pricing": {
+            "schema": 1,
+            "updated": "2026-01-01",
+            "unit": "usd_per_1m_tokens",
+            "reasoning_policy": "as_output",
+            "models": {
+                "test/model": {"input": 3, "output": 15,
+                               "cache_read": 0.3, "cache_write": 3.75},
+            },
+            "aliases": {},
+        },
         "messages": [
             {
                 "id": "msg_user",
@@ -3437,7 +3451,10 @@ def make_selftest_export() -> dict:
 def selftest() -> int:
     tmp = tempfile.mkdtemp(prefix="opencode_selftest_")
     src = os.path.join(tmp, "export.json")
-    write_json(src, make_selftest_export())
+    export = make_selftest_export()
+    write_json(src, export)
+    price_path = os.path.join(tmp, "prices.json")
+    write_json(price_path, export["pricing"])
     out = os.path.join(tmp, "out")
     failures = []
 
@@ -3446,7 +3463,7 @@ def selftest() -> int:
         if not cond:
             failures.append(label)
 
-    stats = run(src, out, max_chars=120, quiet=True)
+    stats = run(src, out, max_chars=120, quiet=True, pricing_path=price_path)
     events_path = os.path.join(out, "events.jsonl")
     check(os.path.isfile(events_path), "events.jsonl written")
     check(os.path.isfile(os.path.join(out, "timeline.md")), "timeline.md written")
@@ -3472,6 +3489,34 @@ def selftest() -> int:
     check(len(stats["malformed_messages"]) == 0, "no message marked malformed in selftest")
     check(stats["counts"]["events"] >= 6, "all parts flattened to events")
     check(stats["tokens"]["computed_total"] > 0, "tokens computed from messages")
+    # Cost estimation, attribution and findings must remain meaningful in the
+    # single-file self-test, without the tests/ folder.
+    check(stats["parser_version"] == SCRIPT_VERSION,
+          f"parser version is {SCRIPT_VERSION}")
+    estimated = stats["cost"]["estimated_total"]
+    check(isinstance(estimated, (int, float)) and estimated > 0,
+          "estimated cost computed from embedded prices")
+    check(stats["cost"]["pricing"]["supplied"] is True,
+          "embedded price table was loaded")
+    attributed = sum(v.get("total") or 0.0
+                     for v in (stats["cost_by_tool"] or {}).values())
+    check(abs(attributed - float(estimated or 0.0)) < 1e-9,
+          "attribution totals equal estimated cost")
+    tool_events = [e for e in evs if e.get("event_type") == "tool"]
+    check(all(isinstance(e.get("est_cost_attributed"), (int, float))
+              for e in tool_events),
+          "tool events carry est_cost_attributed")
+    check(any(e.get("est_cost_message") is not None for e in evs),
+          "message-level est_cost_message attached to events")
+    check(isinstance(stats.get("findings"), list),
+          "findings list present")
+    check(all(f.get("id") != "no_pricing" for f in stats.get("findings") or []),
+          "cost findings enabled by embedded prices")
+    with open(os.path.join(out, "report.md"), encoding="utf-8") as fh:
+        report = fh.read()
+    check("## Key findings" in report, "report has a key findings section")
+    check(all(len(line) < 1000 for line in report.splitlines()),
+          "report line length stays bounded")
 
     print()
     if failures:
@@ -3500,12 +3545,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="optional skill directory for skill-aware analysis")
     ap.add_argument("--pricing", default=None, metavar="PATH",
                     help="price table JSON (default: prices.json next to the "
-                         "script, if present); see prices.example.json")
+                         "script, if present); see prices.example.json, "
+                         "e.g. --pricing prices.json")
     ap.add_argument("--reasoning-policy",
                     choices=list(REASONING_POLICIES), default=None,
                     help="override the price file's reasoning_policy: as_output "
                          "bills reasoning at the output rate; "
-                         "included_in_output does not")
+                         "included_in_output does not "
+                         "(e.g. --reasoning-policy included_in_output)")
     ap.add_argument("--no-redact", action="store_true",
                     help="disable secret redaction in summaries")
     ap.add_argument("--selftest", action="store_true",
@@ -3537,7 +3584,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             reasoning_policy=args.reasoning_policy)
     except Exception as exc:
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        traceback.print_exc()
+        if not isinstance(exc, ValueError):
+            traceback.print_exc()
         return 1
     return 0
 

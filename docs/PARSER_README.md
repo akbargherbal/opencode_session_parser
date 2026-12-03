@@ -120,6 +120,7 @@ message-level value copied onto every event of that message. Never sum it over
 | `by_category` | `input`, `output`, `reasoning`, `cache_read`, `cache_write` -> `est_cost` |
 | `by_phase` | estimated cost per phase, plus `unassigned` |
 | `calibration` | `messages_compared`, `mean_abs_pct_drift`, `worst`, `hint` |
+| `priced_messages` / `skipped_messages` | counts of priced and unpriced assistant messages |
 
 `stats.cache` contains:
 
@@ -195,6 +196,8 @@ Two different fields exist and must not be confused:
 - `events[].est_cost_attributed` — the **event-level** share from attribution.
   Summed over tool events it equals the real-tool totals in `cost_by_tool`; it
   does **not** include the two pseudo-buckets or base context.
+- `events[].est_cost_gen` / `events[].est_cost_ctx` — the generation and context
+  components of `est_cost_attributed`, kept for the findings rules.
 
 Roll up from `message_records`, `stats.cost`, or `stats.cost_by_tool`, never from
 `est_cost_message`.

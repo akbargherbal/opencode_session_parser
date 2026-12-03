@@ -23,6 +23,10 @@ python3 parse_opencode_session.py session.json -o out \
 # Estimate cost with a price table (see prices.example.json)
 python3 parse_opencode_session.py session.json -o out --pricing prices.json
 
+# Override how reasoning tokens are billed
+python3 parse_opencode_session.py session.json -o out --pricing prices.json \
+    --reasoning-policy included_in_output
+
 # Inspect structure only, write nothing
 python3 parse_opencode_session.py session.json --probe
 
@@ -202,6 +206,9 @@ Note: `blobs/` can contain full user text and tool output. Treat it as sensitive
   traced unless they use a recognizable pattern.
 - Token sums depend on what the export recorded; missing fields become 0.
 - Skill phase boundaries are inferred and approximate.
+- Cost attribution and its findings are estimates. Context cost can be overstated
+  when old tool outputs were pruned or compacted, and the retry heuristic counts
+  the next tool call after an error whether or not it is really a retry.
 - Blob selection is heuristic. If a needed artifact is missing, re-read the
   original export or raise `--max-chars`.
 - The generated `report.md` is generic. Curated, session-specific analysis

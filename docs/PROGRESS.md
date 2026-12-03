@@ -9,7 +9,7 @@ Branch: `cost-analysis`. Baseline script fingerprint verified before changes.
 | 1 | done | 2026-12-03 | 87905ed | `phase-1-complete` | 34 pass | Pricing model, cost estimation, docs |
 | 2 | done | 2026-12-03 | 9534a16 | `phase-2-complete` | 48 pass | Cost attribution, waste, reasoning-heavy detection |
 | 3 | done | 2026-12-03 | 2f461f8 | `phase-3-complete` | 69 pass | Findings rules, key findings report section |
-| 4 | not started | — | — | — | — | Docs, hardening, release |
+| 4 | done | 2026-12-03 | see phase commit | `phase-4-complete` | 90 pass (12 skip without samples) | Docs, hardening, version 1.1.0, release |
 
 ## Phase reports
 
@@ -99,3 +99,25 @@ neither stop condition applies.
    `craft_checks.py` was read 7 times, a genuinely noisy loop. A's exploration
    phase is 78% of cost; B's is 51.9%, just over the info threshold.
 5. **Open questions:** none blocking.
+
+### Phase 4
+
+1. **What changed:** set `SCRIPT_VERSION = "1.1.0"`; extended `--selftest` and
+   `make_selftest_export` with an embedded price table and cost/attribution/
+   findings assertions; added CLI help examples; added `CHANGELOG.md`; proofread
+   README and `docs/PARSER_README.md` and documented the extra event fields;
+   added `tests/test_docs.py`, `tests/test_hardening.py` and
+   `tests/test_legacy_compat.py`; redacted paths in `detect_files` and stopped
+   printing tracebacks for `ValueError` pricing errors.
+2. **Tests:** 21 added (90 total). With samples, 90 pass; without samples, 78
+   pass and 12 skip. `-W error`, `py_compile`, `--selftest`, docs consistency and
+   legacy subset checks all pass.
+3. **Sample results:** unchanged estimates (A `$3.107306`, B `$4.015731`),
+   waste shares 0.25% and 4.96%, 5 findings each. Legacy `stats.json` keys and
+   `events.jsonl` columns are a strict subset of the new output on both samples.
+4. **Surprises or deviations:** the legacy `detect_files` path lists were not
+   redacted; the hardening scan caught this, so paths are now passed through
+   `redact_text`. This is a small behaviour change only when a path contains a
+   secret pattern. Everything else is additive.
+5. **Open questions:** none blocking. Branch `cost-analysis` is ready for review
+   and merge; `main` was never pushed to.
