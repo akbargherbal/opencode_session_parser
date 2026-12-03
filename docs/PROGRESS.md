@@ -9,7 +9,7 @@ Branch: `cost-analysis`. Baseline script fingerprint verified before changes.
 | 1 | done | 2026-12-03 | 87905ed | `phase-1-complete` | 34 pass | Pricing model, cost estimation, docs |
 | 2 | done | 2026-12-03 | 9534a16 | `phase-2-complete` | 48 pass | Cost attribution, waste, reasoning-heavy detection |
 | 3 | done | 2026-12-03 | 2f461f8 | `phase-3-complete` | 69 pass | Findings rules, key findings report section |
-| 4 | done | 2026-12-03 | see phase commit | `phase-4-complete` | 90 pass (12 skip without samples) | Docs, hardening, version 1.1.0, release |
+| 4 | done | 2026-12-03 | 0f0d410 | `phase-4-complete` | 90 pass (12 skip without samples) | Docs, hardening, version 1.1.0, release |
 
 ## Phase reports
 
