@@ -53,8 +53,8 @@ regenerates the numbers-only expectations file for different samples.
 |---|---|
 | `timeline.md` | Event-by-event narrative grouped into phases; bounded previews |
 | `events.jsonl` | One JSON object per event (one line each) |
-| `stats.json` | Counts, tokens, recorded and estimated cost, attribution, waste, timing, phases, detectors, skill analysis |
-| `report.md` | Generic automated report answering seven analysis questions |
+| `stats.json` | Counts, tokens, recorded and estimated cost, attribution, waste, findings, timing, phases, detectors, skill analysis |
+| `report.md` | Generic automated report: key findings, seven numbered analysis sections, and cost attribution |
 | `blobs/*.txt` | Full command/input/output/error for selected important events |
 
 `events.jsonl` is the main file for scripting. Every other artifact cites the
@@ -122,6 +122,8 @@ The core detectors use no skill knowledge:
 - **Large outputs** — the biggest tool outputs by character count.
 - **Token/cost/timing** — per message, per phase, and session totals, with both
   session-reported and computed values.
+- **Findings** — prioritised plain-English warnings for waste, repeated reads,
+  retries, low cache reuse, expensive outputs and unpriced models.
 
 ## Skill-aware mode (`--skill-dir`)
 

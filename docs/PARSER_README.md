@@ -218,3 +218,47 @@ The retry heuristic takes the next tool call after a failed one whether or not i
 is really a retry. Loop and retry sets may overlap; the union is counted once and
 the `both` breakdown reports the overlap.
 
+## Findings
+
+`build_findings(stats, events, message_records)` turns the numbers into a short,
+prioritised, plain-English list. Each rule is a small pure function; thresholds
+live in `FINDINGS_CONFIG` at the top of the script. Findings are stored in
+`stats.findings`; `report.md` shows the top 10 at the very top under
+**Key findings**.
+
+Finding shape:
+
+```json
+{
+  "id": "waste_share",
+  "severity": "medium",
+  "title": "Estimated spend lost to loops and retries",
+  "detail": "12.3% of estimated cost was attributed to repeated calls...",
+  "evidence": {"event_indices": [14, 22], "message_indices": []},
+  "est_cost_usd": 0.42
+}
+```
+
+| id | Triggers when | Severity |
+|---|---|---|
+| `waste_share` | waste share of estimated cost is at least `0.10` (high at `0.25`) | medium/high |
+| `repeat_reads` | the same file is read at least `3` times | medium |
+| `identical_retry` | an error is followed by an identical command, at least `2` times | medium |
+| `phase_concentration` | one phase accounts for more than `0.5` of estimated cost | info |
+| `reasoning_heavy` | reasoning share of output plus reasoning is at least `0.6`, or any reasoning-heavy messages exist | low |
+| `low_cache_hit` | cache hit ratio below `0.30` over at least `10` assistant messages | medium |
+| `big_output_carry` | a single tool output's carry cost is at least `0.05` of session cost | medium |
+| `unpriced_models` | any model was unpriced | high |
+| `calibration_drift` | mean absolute drift between recorded and estimated is above `0.15` | medium |
+| `error_rate` | tool error rate is at least `0.2` over at least `10` tool calls | medium |
+
+Without pricing, cost-dependent rules are skipped and one `info` finding,
+`no_pricing`, says so.
+
+Ordering is deterministic: severity (`high`, `medium`, `low`, `info`), then
+estimated cost descending, then `id`, then evidence indices. Titles and details
+are templated from counts, indices, tool names and numbers. Paths and commands
+pass through `one_line` and `redact_text` and are length-capped; raw message text
+is never included. Every evidence index points at an existing message or event.
+
+

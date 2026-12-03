@@ -8,7 +8,7 @@ Branch: `cost-analysis`. Baseline script fingerprint verified before changes.
 | 0 | done | 2026-12-03 | efb3cdc | `phase-0-complete` | 4 pass | Orientation, samples probed, test scaffolding |
 | 1 | done | 2026-12-03 | 87905ed | `phase-1-complete` | 34 pass | Pricing model, cost estimation, docs |
 | 2 | done | 2026-12-03 | 9534a16 | `phase-2-complete` | 48 pass | Cost attribution, waste, reasoning-heavy detection |
-| 3 | not started | — | — | — | — | Findings |
+| 3 | done | 2026-12-03 | see phase commit | `phase-3-complete` | 69 pass | Findings rules, key findings report section |
 | 4 | not started | — | — | — | — | Docs, hardening, release |
 
 ## Phase reports
@@ -77,4 +77,25 @@ neither stop condition applies.
    `(base context)`), and large reads/writes drive most of the cost. `write`
    events can have high generation cost because output tokens for a tool call
    are attached to the message that emitted it. No deviation from the plan.
+5. **Open questions:** none blocking.
+
+### Phase 3
+
+1. **What changed:** added `FINDINGS_CONFIG`, `_finding`, ten small rule
+   functions, `_FINDING_RULES`, `build_findings`, event-level `est_cost_gen` /
+   `est_cost_ctx` fields, and the "Key findings" section at the top of
+   `report.md`; added `tests/test_findings.py`; documented the rules and
+   thresholds in `docs/PARSER_README.md`; updated the README outputs table.
+2. **Tests:** 21 added (69 total), all passing with both samples. Coverage
+   includes one positive fixture per rule, four boundary tests, determinism,
+   config override, secret redaction and evidence integrity.
+3. **Sample results:** A has 5 findings (one big-output carry, two repeat-read
+   groups, reasoning-heavy, phase concentration) and waste share 0.25%. B has
+   5 findings (one big-output carry, two repeat-read groups, reasoning-heavy,
+   phase concentration) and waste share 4.96%.
+4. **Surprises or deviations:** the samples sit below the waste-share and
+   error-rate thresholds, so the headline warning is context cost from large
+   reads plus repeated reads, which matches what the reports show. B's
+   `craft_checks.py` was read 7 times, a genuinely noisy loop. A's exploration
+   phase is 78% of cost; B's is 51.9%, just over the info threshold.
 5. **Open questions:** none blocking.

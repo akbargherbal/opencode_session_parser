@@ -44,6 +44,20 @@ REASONING_HEAVY_VISIBLE_CHARS = 400
 GEN_ONLY_BUCKET = "(no tool: text/reasoning)"
 BASE_CONTEXT_BUCKET = "(base context)"
 
+# Phase 3: one place for every finding threshold (never inline magic numbers).
+FINDINGS_CONFIG = {
+    "waste_share": {"medium": 0.10, "high": 0.25},
+    "repeat_reads": {"min_count": 3},
+    "identical_retry": {"min_count": 2},
+    "phase_concentration": {"share": 0.50},
+    "reasoning_heavy": {"output_share": 0.60},
+    "low_cache_hit": {"max_hit_ratio": 0.30, "min_messages": 10},
+    "big_output_carry": {"share": 0.05, "max_findings": 3},
+    "calibration_drift": {"max_mean_abs_pct": 0.15},
+    "error_rate": {"min_rate": 0.20, "min_calls": 10},
+}
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
+
 # ---------------------------------------------------------------------------
 # small utilities
 # ---------------------------------------------------------------------------
@@ -793,6 +807,8 @@ def apply_attribution(message_records: list[dict], events: list[dict],
     tool_events = [e for e in events if e.get("event_type") == "tool"]
     for ev in tool_events:
         ev["est_cost_attributed"] = 0.0
+        ev["est_cost_gen"] = 0.0
+        ev["est_cost_ctx"] = 0.0
 
     total = (pricing_ctx or {}).get("estimated_total")
     if not pricing_ctx or not pricing_ctx.get("supplied") or total is None:
@@ -879,6 +895,7 @@ def apply_attribution(message_records: list[dict], events: list[dict],
                 name = str(ev.get("tool_name") or "unknown")
                 by_tool[name]["gen_cost"] += share
                 ev["est_cost_attributed"] += share
+                ev["est_cost_gen"] += share
         else:
             gen_only += gen
 
@@ -899,6 +916,7 @@ def apply_attribution(message_records: list[dict], events: list[dict],
             name = str(ev.get("tool_name") or "unknown")
             by_tool[name]["ctx_cost"] += charge
             ev["est_cost_attributed"] += charge
+            ev["est_cost_ctx"] += charge
 
     by_tool[GEN_ONLY_BUCKET] = {
         "calls": 0, "gen_cost": gen_only, "ctx_cost": 0.0,
@@ -1007,6 +1025,320 @@ def apply_attribution(message_records: list[dict], events: list[dict],
             })
     result["reasoning_heavy_messages"] = heavy
     return result
+
+
+# ---------------------------------------------------------------------------
+# findings: plain-English rules over the computed stats (Phase 3)
+# ---------------------------------------------------------------------------
+
+
+def _finding(rule_id: str, severity: str, title: str, detail: str,
+             event_indices: Optional[list[int]] = None,
+             message_indices: Optional[list[int]] = None,
+             est_cost_usd: Optional[float] = None) -> dict:
+    return {
+        "id": rule_id,
+        "severity": severity,
+        "title": one_line(title, 160),
+        "detail": one_line(detail, 300),
+        "evidence": {
+            "event_indices": sorted(set(event_indices or [])),
+            "message_indices": sorted(set(message_indices or [])),
+        },
+        "est_cost_usd": est_cost_usd,
+    }
+
+
+def _event_cost(events: list[dict], indices: list[int]) -> float:
+    by_index = {e["index"]: e for e in events}
+    total = 0.0
+    for idx in set(indices):
+        ev = by_index.get(idx)
+        if ev:
+            total += float(ev.get("est_cost_attributed") or 0.0)
+    return total
+
+
+def _rule_waste_share(stats, events, message_records, config):
+    total = (stats.get("cost") or {}).get("estimated_total")
+    waste = stats.get("waste") or {}
+    if not total:
+        return []
+    share = float(waste.get("share_of_session") or 0.0)
+    thresholds = config["waste_share"]
+    if share >= thresholds["high"]:
+        severity = "high"
+    elif share >= thresholds["medium"]:
+        severity = "medium"
+    else:
+        return []
+    return [_finding(
+        "waste_share", severity,
+        "Estimated spend lost to loops and retries",
+        f"{share:.1%} of estimated cost was attributed to repeated calls or "
+        f"retry-after-error events.",
+        event_indices=waste.get("event_indices") or [],
+        est_cost_usd=float(waste.get("attributed_cost") or 0.0),
+    )]
+
+
+def _rule_repeat_reads(stats, events, message_records, config):
+    minimum = config["repeat_reads"]["min_count"]
+    grouped: dict[str, list[int]] = collections.defaultdict(list)
+    for item in stats.get("files_read") or []:
+        path = str(item.get("path") or "")
+        idx = item.get("event_index")
+        if path and isinstance(idx, int):
+            grouped[path].append(idx)
+    findings = []
+    for path, indices in grouped.items():
+        if len(indices) < minimum:
+            continue
+        safe = one_line(redact_text(path), 120)
+        findings.append(_finding(
+            "repeat_reads", "medium",
+            "The same file was read repeatedly",
+            f"`{safe}` was read {len(indices)} times.",
+            event_indices=indices,
+            est_cost_usd=_event_cost(events, indices),
+        ))
+    return findings
+
+
+def _rule_identical_retry(stats, events, message_records, config):
+    minimum = config["identical_retry"]["min_count"]
+    by_index = {e["index"]: e for e in events}
+    pairs = []
+    for retry in stats.get("retries_after_error") or []:
+        err = by_index.get(retry.get("error_event_index"))
+        nxt = by_index.get(retry.get("next_event_index"))
+        if not err or not nxt:
+            continue
+        err_payload = (err.get("command") or err.get("input") or "").strip()
+        nxt_payload = (nxt.get("command") or nxt.get("input") or "").strip()
+        if not err_payload or err_payload != nxt_payload:
+            continue
+        if (err.get("tool_name") or "") != (nxt.get("tool_name") or ""):
+            continue
+        pairs.append((err["index"], nxt["index"]))
+    if len(pairs) < minimum:
+        return []
+    event_indices = [i for pair in pairs for i in pair]
+    preview = ""
+    if pairs:
+        first = by_index.get(pairs[0][1]) or {}
+        preview = one_line(redact_text(
+            first.get("command") or first.get("input") or ""), 100)
+    return [_finding(
+        "identical_retry", "medium",
+        "Failures were retried with an identical command",
+        f"{len(pairs)} error(s) were followed by the same command"
+        + (f": `{preview}`" if preview else "."),
+        event_indices=event_indices,
+        est_cost_usd=_event_cost(events, [p[1] for p in pairs]),
+    )]
+
+
+def _rule_phase_concentration(stats, events, message_records, config):
+    threshold = config["phase_concentration"]["share"]
+    total = (stats.get("cost") or {}).get("estimated_total")
+    if not total:
+        return []
+    best = None
+    for phase in stats.get("phases") or []:
+        value = float(phase.get("est_cost_assigned") or 0.0)
+        if best is None or value > best[1]:
+            best = (phase.get("name"), value, phase)
+    if not best or best[1] <= threshold * total:
+        return []
+    name, value, phase = best
+    start = phase.get("start_event")
+    end = phase.get("end_event_exclusive")
+    message_indices = []
+    for mrec in message_records:
+        indices = mrec.get("event_indices") or []
+        if indices and isinstance(start, int) and isinstance(end, int) \
+                and start <= indices[0] < end:
+            message_indices.append(mrec["message_index"])
+    return [_finding(
+        "phase_concentration", "info",
+        "Estimated cost is concentrated in one phase",
+        f"Phase `{_cell(name, 60)}` accounts for {value / total:.1%} of "
+        f"estimated cost.",
+        message_indices=message_indices,
+        est_cost_usd=value,
+    )]
+
+
+def _rule_reasoning_heavy(stats, events, message_records, config):
+    threshold = config["reasoning_heavy"]["output_share"]
+    heavy = stats.get("reasoning_heavy_messages") or []
+    token_share = float((stats.get("tokens") or {}).get(
+        "reasoning_share_of_output") or 0.0)
+    if not heavy and token_share < threshold:
+        return []
+    indices = [m["message_index"] for m in heavy]
+    cost = sum(float(m.get("est_cost") or 0.0) for m in heavy)
+    detail = (f"{len(heavy)} message(s) are mostly reasoning"
+              if heavy else
+              f"Reasoning is {token_share:.1%} of output plus reasoning tokens")
+    return [_finding(
+        "reasoning_heavy", "low",
+        "Reasoning dominates generation",
+        detail + ".",
+        message_indices=indices,
+        est_cost_usd=cost if heavy else None,
+    )]
+
+
+def _rule_low_cache_hit(stats, events, message_records, config):
+    thresholds = config["low_cache_hit"]
+    assistant_count = int((stats.get("counts") or {}).get(
+        "roles", {}).get("assistant", 0))
+    if assistant_count < thresholds["min_messages"]:
+        return []
+    hit_ratio = float((stats.get("cache") or {}).get("hit_ratio") or 0.0)
+    if hit_ratio >= thresholds["max_hit_ratio"]:
+        return []
+    return [_finding(
+        "low_cache_hit", "medium",
+        "Cache reuse is low",
+        f"Cache hit ratio is {hit_ratio:.1%} over {assistant_count} assistant "
+        f"messages.",
+    )]
+
+
+def _rule_big_output_carry(stats, events, message_records, config):
+    total = (stats.get("cost") or {}).get("estimated_total")
+    if not total:
+        return []
+    threshold = config["big_output_carry"]["share"]
+    candidates = []
+    for ev in events:
+        if ev.get("event_type") != "tool":
+            continue
+        carry = float(ev.get("est_cost_ctx") or 0.0)
+        if carry >= threshold * total:
+            candidates.append((carry, ev))
+    candidates.sort(key=lambda item: (-item[0], item[1]["index"]))
+    findings = []
+    for carry, ev in candidates[:config["big_output_carry"]["max_findings"]]:
+        preview = one_line(redact_text(
+            ev.get("command") or ev.get("input") or ""), 100)
+        findings.append(_finding(
+            "big_output_carry", "medium",
+            "A large tool output is expensive to carry in context",
+            f"Event [{ev['index']}] ({ev.get('tool_name')}, "
+            f"{human_int(ev.get('output_chars'))} output chars) carries "
+            f"{carry / total:.1%} of estimated cost"
+            + (f": `{preview}`" if preview else "."),
+            event_indices=[ev["index"]],
+            est_cost_usd=carry,
+        ))
+    return findings
+
+
+def _rule_unpriced_models(stats, events, message_records, config):
+    models = ((stats.get("cost") or {}).get("pricing") or {}).get(
+        "unpriced_models") or []
+    if not models:
+        return []
+    safe = ", ".join(f"`{_cell(m, 60)}`" for m in models[:10])
+    return [_finding(
+        "unpriced_models", "high",
+        "Some models have no price",
+        f"The estimate is incomplete: {len(models)} model(s) are unpriced: {safe}.",
+    )]
+
+
+def _rule_calibration_drift(stats, events, message_records, config):
+    cal = ((stats.get("cost") or {}).get("calibration") or {})
+    drift = cal.get("mean_abs_pct_drift")
+    if drift is None or float(drift) <= config["calibration_drift"]["max_mean_abs_pct"]:
+        return []
+    return [_finding(
+        "calibration_drift", "medium",
+        "Estimated costs drift from recorded costs",
+        f"Mean absolute drift is {float(drift):.1%} across "
+        f"{cal.get('messages_compared', 0)} messages; check the "
+        f"reasoning_policy setting.",
+    )]
+
+
+def _rule_error_rate(stats, events, message_records, config):
+    thresholds = config["error_rate"]
+    counts = stats.get("counts") or {}
+    calls = int(counts.get("tool_calls") or 0)
+    errors = int(counts.get("errors") or 0)
+    if calls < thresholds["min_calls"]:
+        return []
+    rate = errors / calls
+    if rate < thresholds["min_rate"]:
+        return []
+    indices = [e["event_index"] for e in (stats.get("errors") or [])
+               if isinstance(e.get("event_index"), int)]
+    return [_finding(
+        "error_rate", "medium",
+        "Tool calls fail often",
+        f"{errors} of {calls} tool calls failed ({rate:.1%}).",
+        event_indices=indices,
+    )]
+
+
+_FINDING_RULES = (
+    _rule_waste_share,
+    _rule_repeat_reads,
+    _rule_identical_retry,
+    _rule_phase_concentration,
+    _rule_reasoning_heavy,
+    _rule_low_cache_hit,
+    _rule_big_output_carry,
+    _rule_unpriced_models,
+    _rule_calibration_drift,
+    _rule_error_rate,
+)
+
+_PRICING_RULES = {"waste_share", "phase_concentration", "big_output_carry",
+                  "unpriced_models", "calibration_drift"}
+
+
+def build_findings(stats: dict, events: list[dict],
+                   message_records: list[dict]) -> list[dict]:
+    """Run the finding rules and return a deterministic, prioritised list."""
+    pricing_supplied = bool(((stats.get("cost") or {}).get("pricing") or {}).get(
+        "supplied"))
+    findings: list[dict] = []
+    for rule in _FINDING_RULES:
+        name = rule.__name__.replace("_rule_", "")
+        if name in _PRICING_RULES and not pricing_supplied:
+            continue
+        try:
+            findings.extend(rule(stats, events, message_records,
+                                 FINDINGS_CONFIG))
+        except Exception:
+            # A finding rule must never break the run.
+            continue
+    if not pricing_supplied:
+        findings.append(_finding(
+            "no_pricing", "info",
+            "No pricing supplied; cost-based findings skipped",
+            "Pass `--pricing PATH` to enable cost, waste and calibration "
+            "findings.",
+        ))
+
+    def sort_key(f: dict) -> tuple:
+        cost = f.get("est_cost_usd")
+        return (
+            SEVERITY_ORDER.get(f.get("severity"), 9),
+            -(float(cost) if isinstance(cost, (int, float)) else -1.0),
+            str(f.get("id")),
+            tuple(f.get("evidence", {}).get("event_indices") or []),
+            tuple(f.get("evidence", {}).get("message_indices") or []),
+            str(f.get("title")),
+        )
+
+    findings.sort(key=sort_key)
+    return findings
 
 
 def tool_status(part: dict, state: dict) -> str:
@@ -2632,6 +2964,31 @@ def build_report(stats: dict, events: list[dict], phases: list[dict],
     L.append(f"- Wall clock: {timing['wall_clock_human'] or 'unknown'}")
     L.append("")
 
+    L.append("## Key findings")
+    L.append("")
+    findings = stats.get("findings") or []
+    if findings:
+        for finding in findings[:10]:
+            pointer_parts = []
+            evidence = finding.get("evidence") or {}
+            if evidence.get("event_indices"):
+                pointer_parts.append("events " + ", ".join(
+                    str(i) for i in evidence["event_indices"][:12]))
+            if evidence.get("message_indices"):
+                pointer_parts.append("messages " + ", ".join(
+                    str(i) for i in evidence["message_indices"][:12]))
+            pointer = (" Evidence: " + "; ".join(pointer_parts) + "."
+                       if pointer_parts else "")
+            cost = finding.get("est_cost_usd")
+            cost_text = (f" Estimated cost {_fmt_usd(cost)}."
+                         if isinstance(cost, (int, float)) else "")
+            L.append(f"- **[{finding['severity'].title()}] "
+                     f"{finding['title']}** — {finding['detail']}"
+                     f"{cost_text}{pointer}")
+    else:
+        L.append("_No findings._")
+    L.append("")
+
     L.append("## 1. Narrative summary")
     L.append("")
     if stats.get("skill"):
@@ -2993,6 +3350,8 @@ def run(path: str, out_dir: str, max_chars: int = DEFAULT_MAX_CHARS,
     stats["cost_drivers"] = attribution["cost_drivers"]
     stats["waste"] = attribution["waste"]
     stats["reasoning_heavy_messages"] = attribution["reasoning_heavy_messages"]
+    stats["findings"] = build_findings(stats, events,
+                                       parsed["message_records"])
     stats["blobs"] = blob_manifest
     stats["phases"] = pstats
 
