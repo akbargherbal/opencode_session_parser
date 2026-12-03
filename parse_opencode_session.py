@@ -1,0 +1,2322 @@
+#!/usr/bin/env python3
+"""Parse an exported OpenCode chat session into inspectable artifacts.
+
+This is a schema-tolerant, standard-library-only parser.  It deliberately never
+prints whole messages or tool outputs: every long value is truncated in the
+summary files, and selected artifacts are written to ``blobs/`` instead.
+
+Typical use::
+
+    python3 parse_opencode_session.py session.json -o out \
+        --skill-dir ./skills/abc-score-writer
+
+The output directory contains timeline.md, events.jsonl, stats.json,
+report.md and blobs/.  See docs/PARSER_README.md for details.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import os
+import re
+import shlex
+import statistics
+import sys
+import tempfile
+import time
+import traceback
+from datetime import datetime, timezone
+from typing import Any, Iterable, Optional
+
+SCRIPT_VERSION = "1.0.0"
+DEFAULT_MAX_CHARS = 400
+
+# ---------------------------------------------------------------------------
+# small utilities
+# ---------------------------------------------------------------------------
+
+
+def as_list(value: Any) -> list:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    return [value]
+
+
+def get_any(d: Any, *keys: str, default: Any = None) -> Any:
+    if not isinstance(d, dict):
+        return default
+    for key in keys:
+        if key in d and d[key] is not None:
+            return d[key]
+    return default
+
+
+def canon(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"))
+    except Exception:
+        return repr(value)
+
+
+def text_of(value: Any, pretty: bool = True) -> str:
+    """Turn an arbitrary JSON-ish value into bounded-input text."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2 if pretty else None,
+                          sort_keys=False)
+    except Exception:
+        return repr(value)
+
+
+def one_line(value: Any, limit: int = 160) -> str:
+    text = re.sub(r"\s+", " ", text_of(value, pretty=False)).strip()
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return text
+
+
+def truncate(text: Any, max_chars: int = DEFAULT_MAX_CHARS) -> str:
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = text_of(text)
+    n = len(text)
+    if n <= max_chars:
+        return text
+    return text[:max_chars] + f"\n... [truncated; original {n} chars]"
+
+
+def ms_to_iso(ms: Any) -> str:
+    if not isinstance(ms, (int, float)) or ms <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ms / 1000.0, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return str(ms)
+
+
+def fmt_duration(ms: Any) -> str:
+    if not isinstance(ms, (int, float)) or ms < 0:
+        return ""
+    if ms < 1000:
+        return f"{int(ms)} ms"
+    if ms < 60_000:
+        return f"{ms / 1000.0:.1f} s"
+    return f"{ms / 60_000.0:.1f} min"
+
+
+def human_int(n: Any) -> str:
+    try:
+        return f"{int(n):,}"
+    except Exception:
+        return str(n)
+
+
+# ---------------------------------------------------------------------------
+# redaction and truncation policy
+# ---------------------------------------------------------------------------
+
+_SECRET_PATTERNS = [
+    (re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|authorization)"
+                r"\b(\s*[:=]\s*)([\"']?)([^\s\"',;}\]]{6,})"),
+     lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}***REDACTED***"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+     lambda m: "Bearer ***REDACTED***"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|"
+                r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"),
+     lambda m: "***REDACTED***"),
+]
+
+
+def redact_text(text: str, enabled: bool = True) -> str:
+    if not enabled or not text:
+        return text
+    for pattern, repl in _SECRET_PATTERNS:
+        try:
+            text = pattern.sub(repl, text)
+        except Exception:
+            pass
+    return text
+
+
+# ---------------------------------------------------------------------------
+# export loading and format detection
+# ---------------------------------------------------------------------------
+
+
+def load_export(path: str) -> tuple[dict, list, dict]:
+    """Return (info, messages, format_info).
+
+    Supports ``{"info": ..., "messages": [...]}``, ``{"messages": [...]}``,
+    ``{"data": {...}}`` and a bare list of messages.  Format detection is
+    recorded rather than assumed.
+    """
+    size = os.path.getsize(path)
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    info: dict = {}
+    messages: list = []
+    fmt = {"top_type": type(data).__name__, "top_keys": [], "shape": "unknown"}
+
+    if isinstance(data, list):
+        messages = data
+        fmt["shape"] = "bare-list"
+    elif isinstance(data, dict):
+        fmt["top_keys"] = list(data.keys())
+        if isinstance(data.get("messages"), list):
+            messages = data["messages"]
+            info = data.get("info") if isinstance(data.get("info"), dict) else {}
+            fmt["shape"] = "info+messages" if info else "messages"
+        elif isinstance(data.get("data"), dict):
+            inner = data["data"]
+            fmt["inner_keys"] = list(inner.keys()) if isinstance(inner, dict) else []
+            if isinstance(inner.get("messages"), list):
+                messages = inner["messages"]
+                info = inner.get("info") if isinstance(inner.get("info"), dict) else {}
+                fmt["shape"] = "data.info+messages"
+            elif isinstance(inner.get("session"), dict) and isinstance(
+                    inner.get("messages"), list):
+                info = inner["session"]
+                messages = inner["messages"]
+                fmt["shape"] = "data.session+messages"
+        elif isinstance(data.get("session"), dict) and isinstance(
+                data.get("messages"), list):
+            info = data["session"]
+            messages = data["messages"]
+            fmt["shape"] = "session+messages"
+        elif isinstance(data.get("id"), str) and ("content" in data or "text" in data):
+            messages = [data]
+            fmt["shape"] = "single-message"
+        else:
+            # Last resort: find the first list value that looks like messages.
+            for key, value in data.items():
+                if isinstance(value, list) and value and all(
+                        isinstance(x, dict) for x in value[:5]):
+                    messages = value
+                    fmt["shape"] = f"dict[{key}]-as-messages"
+                    break
+    fmt["file_size"] = size
+    fmt["message_count"] = len(messages)
+    return info, messages, fmt
+
+
+def probe_export(path: str, max_chars: int = 80) -> None:
+    """Print structure, never full content."""
+    size = os.path.getsize(path)
+    print(f"FILE {path}")
+    print(f"  size={size:,} bytes")
+    info, messages, fmt = load_export(path)
+    print(f"  shape={fmt.get('shape')} top_type={fmt.get('top_type')}")
+    print(f"  top_keys={fmt.get('top_keys')}")
+    print(f"  info_keys={sorted(info.keys())}")
+    print(f"  messages={len(messages)}")
+
+    roles = collections.Counter()
+    part_types = collections.Counter()
+    part_keys = collections.defaultdict(set)
+    part_sizes = collections.defaultdict(list)
+    msg_keys = set()
+    token_paths = collections.Counter()
+    time_paths = collections.Counter()
+    errors = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        roles[str(m.get("type") or m.get("role") or "?")] += 1
+        msg_keys |= set(m.keys())
+        if m.get("tokens"):
+            token_paths["message.tokens"] += 1
+        if m.get("time"):
+            time_paths["message.time"] += 1
+        for p in message_parts(m):
+            if not isinstance(p, dict):
+                part_types["<non-dict>"] += 1
+                continue
+            t = str(p.get("type") or classify_part(p))
+            part_types[t] += 1
+            part_keys[t] |= set(p.keys())
+            try:
+                length = len(text_of(p))
+            except Exception:
+                length = 0
+            part_sizes[t].append(length)
+            if p.get("type") == "tool":
+                st = p.get("state") if isinstance(p.get("state"), dict) else {}
+                if st.get("error") or st.get("status") in ("error", "failed"):
+                    errors += 1
+                if st.get("content") is not None:
+                    token_paths["tool.state.content"] += 1
+                if p.get("time"):
+                    time_paths["tool.time"] += 1
+
+    print(f"  roles={dict(roles)}")
+    print(f"  message_key_union={sorted(msg_keys)}")
+    print(f"  part_types={dict(part_types)}")
+    print(f"  errors={errors}")
+    print(f"  token_paths={dict(token_paths)}")
+    print(f"  time_paths={dict(time_paths)}")
+    for t in sorted(part_types):
+        keys = sorted(part_keys.get(t, set()))
+        sizes = part_sizes.get(t, [])
+        if sizes:
+            print(f"  part {t!r}: keys={keys} n={len(sizes)} "
+                  f"size_min={min(sizes)} size_max={max(sizes)} "
+                  f"size_median={int(statistics.median(sizes))}")
+        else:
+            print(f"  part {t!r}: keys={keys}")
+
+    print("\n  first message of each role (bounded):")
+    seen = set()
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("type") or m.get("role") or "?")
+        if role in seen:
+            continue
+        seen.add(role)
+        print(f"    [{i}] role={role} keys={sorted(m.keys())}")
+        if m.get("text"):
+            print(f"         text={truncate(m.get('text'), max_chars)!r}")
+        parts = message_parts(m)
+        print(f"         parts={len(parts)} types="
+              f"{[str(p.get('type') or classify_part(p)) for p in parts[:6] if isinstance(p, dict)]}")
+        if m.get("tokens"):
+            print(f"         tokens={truncate(text_of(m.get('tokens')), max_chars)}")
+        if m.get("time"):
+            print(f"         time={truncate(text_of(m.get('time')), max_chars)}")
+
+    print("\n  tool examples (bounded):")
+    shown = 0
+    for i, m in enumerate(messages):
+        for p in message_parts(m):
+            if isinstance(p, dict) and p.get("type") == "tool":
+                st = p.get("state") if isinstance(p.get("state"), dict) else {}
+                print(f"    [{i}] name={p.get('name')!r} keys={sorted(p.keys())}")
+                print(f"         state_keys={sorted(st.keys())}")
+                print(f"         input={truncate(text_of(st.get('input')), max_chars)!r}")
+                content = st.get("content")
+                print(f"         content_type={type(content).__name__} "
+                      f"content_len={len(content) if hasattr(content, '__len__') else 0}")
+                print(f"         status={st.get('status')!r} error="
+                      f"{truncate(text_of(st.get('error')), max_chars)!r}")
+                print(f"         time={truncate(text_of(p.get('time')), max_chars)}")
+                shown += 1
+                break
+        if shown >= 3:
+            break
+
+
+# ---------------------------------------------------------------------------
+# message / part helpers
+# ---------------------------------------------------------------------------
+
+
+def message_parts(message: Any) -> list:
+    if not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    if isinstance(content, list):
+        return content
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    parts = message.get("parts")
+    if isinstance(parts, list):
+        return parts
+    return []
+
+
+def classify_part(part: Any) -> str:
+    if not isinstance(part, dict):
+        return "unrecognized"
+    if part.get("type"):
+        return str(part.get("type"))
+    if "name" in part and ("state" in part or "input" in part or "args" in part):
+        return "tool"
+    if "text" in part:
+        return "text"
+    return "unrecognized"
+
+
+def normalize_role(message: Any) -> str:
+    if not isinstance(message, dict):
+        return "unknown"
+    return str(message.get("type") or message.get("role") or "unknown")
+
+
+def normalize_tokens(tokens: Any) -> dict:
+    t = tokens if isinstance(tokens, dict) else {}
+    cache = t.get("cache") if isinstance(t.get("cache"), dict) else {}
+    def num(key: str, source: dict = t) -> int:
+        value = source.get(key)
+        try:
+            return int(value)
+        except Exception:
+            return 0
+    return {
+        "input": num("input"),
+        "output": num("output"),
+        "reasoning": num("reasoning"),
+        "cache_read": num("read", cache),
+        "cache_write": num("write", cache),
+    }
+
+
+def tokens_total(t: dict) -> int:
+    return sum(int(t.get(k) or 0) for k in
+               ("input", "output", "reasoning", "cache_read", "cache_write"))
+
+
+def tool_status(part: dict, state: dict) -> str:
+    status = state.get("status") or part.get("status")
+    if state.get("error") or part.get("error"):
+        return "error"
+    if not status:
+        return "unknown"
+    return str(status)
+
+
+def extract_error(part: dict, state: dict) -> str:
+    for value in (state.get("error"), part.get("error"),
+                  (part.get("metadata") or {}).get("error")
+                  if isinstance(part.get("metadata"), dict) else None):
+        if not value:
+            continue
+        if isinstance(value, dict):
+            msg = value.get("message") or value.get("error") or value.get("type")
+            if msg:
+                return str(msg)
+            return text_of(value)
+        return str(value)
+    if tool_status(part, state) in ("error", "failed"):
+        text = tool_output_text(state)
+        return text or "tool failed without a recorded error"
+    return ""
+
+
+def tool_output_text(state: dict) -> str:
+    chunks: list[str] = []
+    content = state.get("content")
+    if isinstance(content, str):
+        chunks.append(content)
+    elif isinstance(content, list):
+        for item in content:
+            if isinstance(item, str):
+                chunks.append(item)
+            elif isinstance(item, dict):
+                itype = item.get("type")
+                if itype == "text" or "text" in item:
+                    chunks.append(str(item.get("text") or ""))
+                elif itype == "file":
+                    chunks.append(
+                        f"[file {item.get('filename') or item.get('name') or '?'}]")
+                else:
+                    chunks.append(text_of(item, pretty=False))
+            else:
+                chunks.append(str(item))
+    for key in ("output", "stdout", "stderr", "result", "message"):
+        value = state.get(key)
+        if value:
+            if isinstance(value, (dict, list)):
+                chunks.append(text_of(value))
+            else:
+                chunks.append(str(value))
+    return "\n".join(c for c in chunks if c)
+
+
+def extract_tool_input(part: dict, state: dict) -> Any:
+    for value in (state.get("input"), state.get("args"), part.get("input"),
+                  part.get("args"), part.get("arguments")):
+        if value is not None:
+            return value
+    return {}
+
+
+def extract_command(name: str, tool_input: Any) -> str:
+    if isinstance(tool_input, str):
+        return tool_input
+    if not isinstance(tool_input, dict):
+        return ""
+    for key in ("command", "cmd", "script", "shell", "input"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    args = tool_input.get("args")
+    if isinstance(args, list) and args and all(isinstance(x, str) for x in args):
+        return " ".join(args)
+    return ""
+
+
+def extract_paths(tool_input: Any) -> list[str]:
+    if not isinstance(tool_input, dict):
+        return []
+    values = []
+    for key in ("path", "filePath", "file_path", "filename", "file",
+                "target", "target_file", "absolute_path"):
+        value = tool_input.get(key)
+        if isinstance(value, str):
+            values.append(value)
+    for key in ("paths", "files"):
+        value = tool_input.get(key)
+        if isinstance(value, list):
+            values.extend(str(x) for x in value if isinstance(x, str))
+    return values
+
+
+def summarize_files(files: Any) -> list[dict]:
+    out = []
+    for f in as_list(files):
+        if not isinstance(f, dict):
+            continue
+        data = f.get("data")
+        size = len(data) if isinstance(data, str) else 0
+        if isinstance(data, str) and f.get("encoding") == "base64":
+            size = int(size * 3 / 4)
+        source = f.get("source") if isinstance(f.get("source"), dict) else {}
+        out.append({
+            "name": f.get("name") or f.get("filename") or f.get("path"),
+            "mime": f.get("mime") or f.get("mimeType"),
+            "size_chars": size,
+            "source": source.get("uri") or source.get("path"),
+            "mention": one_line(f.get("mention"), 120) if f.get("mention") else "",
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# core parsing
+# ---------------------------------------------------------------------------
+
+
+def _part_duration_ms(part: dict, msg_time: dict) -> int:
+    pt = part.get("time") if isinstance(part.get("time"), dict) else {}
+    try:
+        start = pt.get("created") or msg_time.get("created")
+        end = pt.get("completed") or pt.get("ran")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)) and end >= start:
+            return int(end - start)
+    except Exception:
+        pass
+    return 0
+
+
+def _message_duration_ms(message: dict) -> int:
+    mt = message.get("time") if isinstance(message.get("time"), dict) else {}
+    try:
+        start = mt.get("created")
+        end = mt.get("completed") or mt.get("updated")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)) and end >= start:
+            return int(end - start)
+    except Exception:
+        pass
+    return 0
+
+
+def parse_session(info: dict, messages: list, fmt: dict, path: str,
+                  max_chars: int = DEFAULT_MAX_CHARS,
+                  do_redact: bool = True) -> dict:
+    """Normalize a session into events, message records and full-text side stores."""
+    events: list[dict] = []
+    full_store: dict[int, dict] = {}
+    malformed: list[dict] = []
+    unrecognized: list[dict] = []
+    message_records: list[dict] = []
+    errors: list[dict] = []
+
+    def add_event(ev: dict, full_input: str = "", full_output: str = "",
+                  full_command: str = "", full_error: str = "") -> None:
+        ev["index"] = len(events)
+        ev["input"] = truncate(redact_text(full_input, do_redact), max_chars)
+        ev["output"] = truncate(redact_text(full_output, do_redact), max_chars)
+        ev["error"] = truncate(redact_text(full_error, do_redact), max_chars)
+        ev["command"] = truncate(redact_text(full_command, do_redact), max_chars)
+        ev["input_chars"] = len(full_input)
+        ev["output_chars"] = len(full_output)
+        ev["error_chars"] = len(full_error)
+        ev["command_chars"] = len(full_command)
+        full_store[ev["index"]] = {
+            "input": full_input, "output": full_output,
+            "command": full_command, "error": full_error,
+        }
+        events.append(ev)
+
+    for mi, message in enumerate(messages):
+        try:
+            if not isinstance(message, dict):
+                raise ValueError(f"message is {type(message).__name__}, not an object")
+            role = normalize_role(message)
+            mid = str(message.get("id") or f"message-{mi}")
+            mt = message.get("time") if isinstance(message.get("time"), dict) else {}
+            toks = normalize_tokens(message.get("tokens"))
+            cost = message.get("cost") if isinstance(message.get("cost"), (int, float)) else 0
+            model = message.get("model") if isinstance(message.get("model"), dict) else {}
+            duration = _message_duration_ms(message)
+            parts = message_parts(message)
+            mrec = {
+                "message_index": mi,
+                "message_id": mid,
+                "role": role,
+                "agent": message.get("agent"),
+                "model": model,
+                "tokens": toks,
+                "tokens_total": tokens_total(toks),
+                "cost": cost,
+                "duration_ms": duration,
+                "created_ms": mt.get("created"),
+                "completed_ms": mt.get("completed"),
+                "created_iso": ms_to_iso(mt.get("created")),
+                "completed_iso": ms_to_iso(mt.get("completed")),
+                "part_count": len(parts),
+                "event_indices": [],
+                "tool_names": [],
+                "text_chars": 0,
+                "reasoning_chars": 0,
+                "tool_output_chars": 0,
+            }
+            message_records.append(mrec)
+            common = {
+                "message_index": mi,
+                "message_id": mid,
+                "role": role,
+                "agent": message.get("agent"),
+                "model_id": model.get("id"),
+                "model_provider": model.get("providerID"),
+                "model_variant": model.get("variant"),
+                "tokens_input": toks["input"],
+                "tokens_output": toks["output"],
+                "tokens_reasoning": toks["reasoning"],
+                "tokens_cache_read": toks["cache_read"],
+                "tokens_cache_write": toks["cache_write"],
+                "tokens_total": tokens_total(toks),
+                "cost": cost,
+                "message_duration_ms": duration,
+                "message_created_ms": mt.get("created"),
+                "message_completed_ms": mt.get("completed"),
+            }
+
+            if role in ("user", "human"):
+                files = summarize_files(message.get("files"))
+                text = message.get("text")
+                if text is None:
+                    text = "\n".join(
+                        str(p.get("text", "")) for p in parts
+                        if isinstance(p, dict) and p.get("type") == "text")
+                ev = dict(common)
+                ev.update({
+                    "event_type": "user_message",
+                    "part_index": None,
+                    "part_type": "user",
+                    "tool_name": "",
+                    "tool_id": "",
+                    "status": "completed",
+                    "timestamp_ms": mt.get("created"),
+                    "timestamp": ms_to_iso(mt.get("created")),
+                    "duration_ms": 0,
+                    "files": files,
+                    "files_count": len(files),
+                    "agents": message.get("agents") or [],
+                    "is_first_part": True,
+                    "message_part_count": 1,
+                })
+                add_event(ev, full_output=str(text or ""))
+                mrec["event_indices"].append(ev["index"])
+                mrec["text_chars"] += len(str(text or ""))
+
+            elif role in ("idle", "stop"):
+                ev = dict(common)
+                ev.update({
+                    "event_type": "idle",
+                    "part_index": None,
+                    "part_type": role,
+                    "tool_name": "",
+                    "tool_id": "",
+                    "status": str(message.get("outcome") or "idle"),
+                    "timestamp_ms": mt.get("created"),
+                    "timestamp": ms_to_iso(mt.get("created")),
+                    "duration_ms": 0,
+                    "is_first_part": True,
+                    "message_part_count": 1,
+                })
+                add_event(ev, full_output=str(message.get("outcome") or ""))
+                mrec["event_indices"].append(ev["index"])
+
+            elif role in ("assistant", "ai", "model"):
+                if not parts and message.get("text"):
+                    parts = [{"type": "text", "text": message.get("text")}]
+                if not parts:
+                    ev = dict(common)
+                    ev.update({
+                        "event_type": "assistant_empty",
+                        "part_index": None,
+                        "part_type": "assistant",
+                        "tool_name": "",
+                        "tool_id": "",
+                        "status": str(message.get("finish") or "empty"),
+                        "timestamp_ms": mt.get("created"),
+                        "timestamp": ms_to_iso(mt.get("created")),
+                        "duration_ms": duration,
+                        "is_first_part": True,
+                        "message_part_count": 0,
+                    })
+                    add_event(ev)
+                    mrec["event_indices"].append(ev["index"])
+                for pi, part in enumerate(parts):
+                    if not isinstance(part, dict):
+                        ev = dict(common)
+                        ev.update({
+                            "event_type": "unrecognized",
+                            "part_index": pi,
+                            "part_type": "<non-dict>",
+                            "tool_name": "",
+                            "tool_id": "",
+                            "status": "unparsed",
+                            "timestamp_ms": mt.get("created"),
+                            "timestamp": ms_to_iso(mt.get("created")),
+                            "duration_ms": 0,
+                            "is_first_part": pi == 0,
+                            "message_part_count": len(parts),
+                        })
+                        add_event(ev, full_output=repr(part))
+                        mrec["event_indices"].append(ev["index"])
+                        unrecognized.append({
+                            "event_index": ev["index"], "message_id": mid,
+                            "part_type": "<non-dict>", "keys": [],
+                            "reason": "part was not a JSON object",
+                            "sample": one_line(repr(part), 180),
+                        })
+                        continue
+
+                    ptype = classify_part(part)
+                    pt = part.get("time") if isinstance(part.get("time"), dict) else {}
+                    dur = _part_duration_ms(part, mt)
+                    ts = pt.get("created") or mt.get("created")
+                    base = dict(common)
+                    base.update({
+                        "part_index": pi,
+                        "part_type": ptype,
+                        "timestamp_ms": ts,
+                        "timestamp": ms_to_iso(ts),
+                        "duration_ms": dur,
+                        "is_first_part": pi == 0,
+                        "message_part_count": len(parts),
+                        "part_keys": sorted(part.keys()),
+                    })
+
+                    if ptype == "tool":
+                        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                        tool_name = str(part.get("name") or part.get("tool") or "unknown")
+                        tool_input = extract_tool_input(part, state)
+                        command = extract_command(tool_name, tool_input)
+                        output = tool_output_text(state)
+                        err = extract_error(part, state)
+                        status = tool_status(part, state)
+                        full_input = text_of(tool_input)
+                        ev = dict(base)
+                        ev.update({
+                            "event_type": "tool",
+                            "tool_name": tool_name,
+                            "tool_id": str(part.get("id") or state.get("id") or ""),
+                            "status": status,
+                            "executed": part.get("executed"),
+                            "tool_metadata": state.get("metadata") if isinstance(
+                                state.get("metadata"), dict) else {},
+                        })
+                        add_event(ev, full_input=full_input, full_output=output,
+                                  full_command=command, full_error=err)
+                        mrec["event_indices"].append(ev["index"])
+                        mrec["tool_names"].append(tool_name)
+                        mrec["tool_output_chars"] += len(output)
+                        if status in ("error", "failed") or err:
+                            errors.append({
+                                "event_index": ev["index"],
+                                "message_id": mid,
+                                "tool_name": tool_name,
+                                "tool_id": ev["tool_id"],
+                                "status": status,
+                                "error": one_line(err, 300),
+                                "command": one_line(command, 220),
+                                "input": one_line(full_input, 220),
+                            })
+
+                    elif ptype in ("reasoning", "text", "thinking", "analysis"):
+                        text = (part.get("text") or part.get("summary")
+                                or part.get("content") or "")
+                        if not isinstance(text, str):
+                            text = text_of(text)
+                        ev = dict(base)
+                        ev.update({
+                            "event_type": "reasoning" if ptype in (
+                                "reasoning", "thinking", "analysis") else "text",
+                            "tool_name": "",
+                            "tool_id": "",
+                            "status": "completed",
+                        })
+                        if isinstance(part.get("native"), dict):
+                            ev["native_reasoning_field"] = part["native"].get("reasoningField")
+                        add_event(ev, full_output=text)
+                        mrec["event_indices"].append(ev["index"])
+                        if ev["event_type"] == "reasoning":
+                            mrec["reasoning_chars"] += len(text)
+                        else:
+                            mrec["text_chars"] += len(text)
+
+                    elif ptype in ("compaction",):
+                        ev = dict(base)
+                        ev.update({
+                            "event_type": "compaction",
+                            "tool_name": "",
+                            "tool_id": "",
+                            "status": str(part.get("status") or "completed"),
+                        })
+                        add_event(ev, full_output=text_of(part))
+                        mrec["event_indices"].append(ev["index"])
+
+                    elif ptype in ("file", "patch"):
+                        ev = dict(base)
+                        ev.update({
+                            "event_type": ptype,
+                            "tool_name": "",
+                            "tool_id": "",
+                            "status": "completed",
+                        })
+                        add_event(ev, full_input=text_of(part.get("input") or ""),
+                                  full_output=text_of(part))
+                        mrec["event_indices"].append(ev["index"])
+
+                    else:
+                        ev = dict(base)
+                        ev.update({
+                            "event_type": "unrecognized",
+                            "tool_name": "",
+                            "tool_id": "",
+                            "status": "unrecognized",
+                        })
+                        add_event(ev, full_output=text_of(part))
+                        mrec["event_indices"].append(ev["index"])
+                        unrecognized.append({
+                            "event_index": ev["index"], "message_id": mid,
+                            "part_type": ptype, "keys": sorted(part.keys()),
+                            "reason": "unknown part type (preserved, not parsed)",
+                            "sample": one_line(text_of(part), 180),
+                        })
+
+            else:
+                # system/developer/other roles: keep a bounded record
+                ev = dict(common)
+                ev.update({
+                    "event_type": "message",
+                    "part_index": None,
+                    "part_type": role,
+                    "tool_name": "",
+                    "tool_id": "",
+                    "status": "completed",
+                    "timestamp_ms": mt.get("created"),
+                    "timestamp": ms_to_iso(mt.get("created")),
+                    "duration_ms": duration,
+                    "is_first_part": True,
+                    "message_part_count": len(parts),
+                })
+                add_event(ev, full_output=str(message.get("text") or text_of(parts)))
+                mrec["event_indices"].append(ev["index"])
+
+        except Exception as exc:
+            malformed.append({
+                "message_index": mi,
+                "message_id": message.get("id") if isinstance(message, dict) else None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "traceback_tail": traceback.format_exc().splitlines()[-3:],
+            })
+            continue
+
+    return {
+        "events": events,
+        "full_store": full_store,
+        "malformed_messages": malformed,
+        "unrecognized_parts": unrecognized,
+        "message_records": message_records,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# generic detectors (no skill knowledge)
+# ---------------------------------------------------------------------------
+
+SHELL_NAMES = {"shell", "bash", "sh", "zsh", "terminal", "exec", "run",
+               "command", "cmd", "process"}
+READ_NAMES = {"read", "view", "open", "open_file", "read_file", "cat_file"}
+WRITE_NAMES = {"write", "edit", "patch", "multiedit", "apply_patch",
+               "create", "create_file", "write_file", "replace"}
+SEARCH_NAMES = {"grep", "glob", "search", "find", "rg", "ripgrep"}
+
+
+def is_shell_tool(name: str) -> bool:
+    return (name or "").lower() in SHELL_NAMES or bool(
+        re.search(r"(bash|shell|terminal|exec|command)", name or "", re.I))
+
+
+def is_read_tool(name: str) -> bool:
+    return (name or "").lower() in READ_NAMES
+
+
+def is_write_tool(name: str) -> bool:
+    return (name or "").lower() in WRITE_NAMES
+
+
+def _clean_path(path: str) -> str:
+    if not path:
+        return ""
+    p = path.strip().strip("'\"`").rstrip(".,);]")
+    p = p.replace("\\", "/")
+    if not p or p in ("/dev/null", "null", "-", "NUL", "=", "=="):
+        return ""
+    if p.startswith("=") or ("=" in p and "/" not in p):
+        return ""
+    if p.startswith("$") or p.startswith("<") or p.startswith("("):
+        return ""
+    if len(p) > 300:
+        return ""
+    if re.fullmatch(r"[0-9eE.+-]+:?", p):
+        return ""
+    return p
+
+
+def _path_like(token: str) -> bool:
+    if not token or token.startswith("-"):
+        return False
+    if token in ("|", "&&", "||", ";", ">", ">>"):
+        return False
+    if token.startswith(("http://", "https://", "file://")):
+        return True
+    return ("/" in token or "." in token) and not token.startswith("--")
+
+
+def _shell_tokens(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, posix=True)
+    except Exception:
+        return segment.split()
+
+
+def reads_from_command(command: str) -> list[str]:
+    if not command:
+        return []
+    out = []
+    pattern = re.compile(
+        r"(?:^|[;&|]\s*|\b)(cat|head|tail|less|more|sed|awk|grep|rg)\s+([^\n;&|]+)",
+        re.I)
+    for m in pattern.finditer(command):
+        cmd = m.group(1).lower()
+        body = m.group(2)
+        tokens = _shell_tokens(body)
+        candidates = []
+        for tok in tokens:
+            if tok.startswith("-"):
+                continue
+            if re.fullmatch(r"\d+(?:,\d+)?[a-z]?", tok):
+                continue
+            if _path_like(tok):
+                candidates.append(tok)
+        if not candidates:
+            continue
+        if cmd in ("sed", "awk"):
+            out.append(candidates[-1])
+        elif cmd in ("grep", "rg"):
+            out.append(candidates[-1])
+        elif cmd in ("head", "tail"):
+            out.append(candidates[-1])
+        else:
+            out.extend(candidates)
+    # explicit "read" style commands are already covered by the read tool
+    return sorted(set(_clean_path(p) for p in out if _clean_path(p)))
+
+
+def writes_from_command(command: str) -> list[str]:
+    if not command:
+        return []
+    out = []
+
+    def add(p: str) -> None:
+        p = _clean_path(p)
+        if p:
+            out.append(p)
+
+    for m in re.finditer(r"(?:^|\s)(?:>>?|1>>?|2>>?)\s*([^\s|;&<>]+)", command):
+        add(m.group(1))
+    for m in re.finditer(r"(?:^|\s)tee(?:\s+-a)?\s+([^\s|;&]+)", command):
+        add(m.group(1))
+    # Only genuine output flags.  Inputs such as --skeleton/--intake/--fill are
+    # deliberately excluded: treating them as writes inflated files_written.
+    for m in re.finditer(r"(?:^|\s)(?:--out|--output|--report|--validation-out|"
+                         r"--write|--result)\s+([^\s|;&]+)", command):
+        add(m.group(1))
+    # Bare -o is an output only when not a tool's own flag (unzip/apt/curl -o).
+    if not re.search(r"\b(?:unzip|apt-get|apt|curl|wget)\b", command):
+        for m in re.finditer(r"(?:^|\s)-o\s+([^\s|;&]+)", command):
+            add(m.group(1))
+    for m in re.finditer(r"(?:^|\s)(?:cp|mv)\s+(?:-[^\s]+\s+)*"
+                         r"([^\s|;&]+)\s+([^\s|;&]+)", command):
+        add(m.group(2))
+    for m in re.finditer(r"\bopen\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"][wa+]", command):
+        add(m.group(1))
+    for m in re.finditer(r"\bPath\(\s*['\"]([^'\"]+)['\"]\s*\)\s*\.write_text", command):
+        add(m.group(1))
+    for m in re.finditer(r"\bsed\s+-i[^\s]*\s+[^\s]+\s+([^\s|;&]+)", command):
+        add(m.group(1))
+    for m in re.finditer(r"\btouch\s+([^\s|;&]+)", command):
+        add(m.group(1))
+    seen = set()
+    uniq = []
+    for p in out:
+        if p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return uniq
+
+
+def paths_from_patch(text: str) -> list[str]:
+    out = []
+    for pat in (r"^\+\+\+\s+(?:b/)?(.+)$", r"^\*\*\*\s+(?:Update|Add|Delete) File:\s*(.+)$",
+                r"^---\s+a/(.+)$"):
+        for m in re.finditer(pat, text or "", re.M):
+            p = _clean_path(m.group(1).strip())
+            if p:
+                out.append(p)
+    return sorted(set(out))
+
+
+def detect_files(events: list[dict], full_store: dict) -> tuple[list[dict], list[dict]]:
+    reads: list[dict] = []
+    writes: list[dict] = []
+    seen_r = set()
+    seen_w = set()
+
+    def add_read(idx: int, path: str, via: str) -> None:
+        p = _clean_path(path)
+        if not p or p.startswith("file://"):
+            return
+        key = (idx, p)
+        if key in seen_r:
+            return
+        seen_r.add(key)
+        reads.append({"event_index": idx, "path": p, "via": via})
+        events[idx].setdefault("files_read", []).append(p)
+
+    def add_write(idx: int, path: str, via: str) -> None:
+        p = _clean_path(path)
+        if not p or p.startswith("file://"):
+            return
+        key = (idx, p)
+        if key in seen_w:
+            return
+        seen_w.add(key)
+        writes.append({"event_index": idx, "path": p, "via": via})
+        events[idx].setdefault("files_written", []).append(p)
+
+    for ev in events:
+        idx = ev["index"]
+        if ev.get("event_type") != "tool":
+            if ev.get("event_type") == "file":
+                text = full_store.get(idx, {}).get("output", "")
+                for p in paths_from_patch(text):
+                    add_read(idx, p, "file-part")
+            if ev.get("event_type") == "patch":
+                text = full_store.get(idx, {}).get("output", "")
+                for p in paths_from_patch(text):
+                    add_write(idx, p, "patch-part")
+            continue
+        name = ev.get("tool_name") or ""
+        command = full_store.get(idx, {}).get("command", "")
+        input_text = full_store.get(idx, {}).get("input", "")
+        paths = extract_paths_from_input_text(input_text)
+        if is_read_tool(name):
+            for p in paths:
+                add_read(idx, p, name)
+        if is_write_tool(name):
+            for p in paths:
+                add_write(idx, p, name)
+        if is_shell_tool(name) or command:
+            for p in reads_from_command(command):
+                add_read(idx, p, "shell")
+            for p in writes_from_command(command):
+                add_write(idx, p, "shell")
+    return reads, writes
+
+
+def extract_paths_from_input_text(input_text: str) -> list[str]:
+    try:
+        obj = json.loads(input_text)
+        return extract_paths(obj)
+    except Exception:
+        return []
+
+
+def detect_shell_commands(events: list[dict], full_store: dict) -> list[dict]:
+    out = []
+    for ev in events:
+        if ev.get("event_type") != "tool":
+            continue
+        name = ev.get("tool_name") or ""
+        command = full_store.get(ev["index"], {}).get("command", "")
+        if not command and not is_shell_tool(name):
+            continue
+        out.append({
+            "event_index": ev["index"],
+            "message_id": ev.get("message_id"),
+            "tool_name": name,
+            "status": ev.get("status"),
+            "duration_ms": ev.get("duration_ms"),
+            "command": truncate(command, 500),
+            "command_chars": len(command),
+        })
+    return out
+
+
+def _tool_signature(ev: dict, full_store: dict) -> str:
+    name = ev.get("tool_name") or ""
+    inp = full_store.get(ev["index"], {}).get("input", "")
+    cmd = full_store.get(ev["index"], {}).get("command", "")
+    payload = cmd if cmd else inp
+    payload = re.sub(r"\s+", " ", payload).strip()
+    h = hashlib.sha1(payload.encode("utf-8", "replace")).hexdigest()[:16]
+    return f"{name}|{h}"
+
+
+def _fuzzy_command(ev: dict, full_store: dict) -> str:
+    cmd = full_store.get(ev["index"], {}).get("command", "")
+    if not cmd:
+        cmd = full_store.get(ev["index"], {}).get("input", "")
+    cmd = re.sub(r"\s+", " ", cmd).strip()
+    cmd = re.sub(r"/content/chat/\S+", "<path>", cmd)
+    cmd = re.sub(r"\b\d+(?:\.\d+)?\b", "<n>", cmd)
+    return cmd
+
+
+def detect_loops(events: list[dict], full_store: dict) -> list[dict]:
+    tools = [e for e in events if e.get("event_type") == "tool"]
+    exact: dict[str, list[int]] = collections.defaultdict(list)
+    for ev in tools:
+        exact[_tool_signature(ev, full_store)].append(ev["index"])
+
+    groups = []
+    for sig, indices in exact.items():
+        if len(indices) > 1:
+            first = events[indices[0]]
+            groups.append({
+                "kind": "exact",
+                "tool_name": first.get("tool_name"),
+                "count": len(indices),
+                "event_indices": indices,
+                "sample": one_line(full_store.get(indices[0], {}).get("command")
+                                   or full_store.get(indices[0], {}).get("input"), 240),
+            })
+
+    # Near-identical shell calls (same tool, command similarity >= 0.92).
+    shell = [e for e in tools if is_shell_tool(e.get("tool_name") or "")]
+    used = set()
+    for i in range(len(shell)):
+        if shell[i]["index"] in used:
+            continue
+        base = _fuzzy_command(shell[i], full_store)
+        if len(base) < 20:
+            continue
+        group = [shell[i]["index"]]
+        for j in range(i + 1, len(shell)):
+            if shell[j]["index"] in used:
+                continue
+            other = _fuzzy_command(shell[j], full_store)
+            if not other:
+                continue
+            try:
+                import difflib
+                ratio = difflib.SequenceMatcher(None, base, other).ratio()
+            except Exception:
+                ratio = 0.0
+            if ratio >= 0.92:
+                group.append(shell[j]["index"])
+        if len(group) > 1:
+            used.update(group)
+            groups.append({
+                "kind": "near",
+                "tool_name": shell[i].get("tool_name"),
+                "count": len(group),
+                "event_indices": group,
+                "sample": one_line(base, 240),
+            })
+    # Drop near groups that duplicate exact groups.
+    exact_sets = {tuple(g["event_indices"]) for g in groups if g["kind"] == "exact"}
+    groups = [g for g in groups if not (g["kind"] == "near" and
+                                        tuple(g["event_indices"]) in exact_sets)]
+    groups.sort(key=lambda g: (-g["count"], g["event_indices"][0]))
+    return groups
+
+
+def detect_retries(events: list[dict], errors: list[dict],
+                   full_store: dict) -> list[dict]:
+    out = []
+    tool_positions = {e["index"]: i for i, e in enumerate(events)
+                      if e.get("event_type") == "tool"}
+    for err in errors:
+        idx = err["event_index"]
+        pos = tool_positions.get(idx)
+        if pos is None:
+            continue
+        next_calls = []
+        for ev in events[idx + 1: idx + 8]:
+            if ev.get("event_type") == "tool":
+                next_calls.append(ev)
+                break
+        if next_calls:
+            nxt = next_calls[0]
+            out.append({
+                "error_event_index": idx,
+                "error_tool": err.get("tool_name"),
+                "error": err.get("error"),
+                "next_event_index": nxt["index"],
+                "next_tool": nxt.get("tool_name"),
+                "next_status": nxt.get("status"),
+                "next_action": one_line(
+                    full_store.get(nxt["index"], {}).get("command")
+                    or full_store.get(nxt["index"], {}).get("input"), 240),
+            })
+    return out
+
+
+def detect_large_outputs(events: list[dict], limit: int = 10) -> list[dict]:
+    tools = [e for e in events if e.get("event_type") == "tool"]
+    tools.sort(key=lambda e: e.get("output_chars") or 0, reverse=True)
+    return [{
+        "event_index": e["index"],
+        "tool_name": e.get("tool_name"),
+        "status": e.get("status"),
+        "output_chars": e.get("output_chars"),
+        "input_chars": e.get("input_chars"),
+        "command": one_line(e.get("command"), 160),
+        "output_preview": truncate(e.get("output"), 160),
+    } for e in tools[:limit]]
+
+
+def top_messages(message_records: list[dict], limit: int = 10) -> list[dict]:
+    def weight(m: dict) -> int:
+        return int(m.get("tokens_total") or 0)
+    ranked = sorted(message_records, key=weight, reverse=True)
+    return [{
+        "message_index": m["message_index"],
+        "message_id": m["message_id"],
+        "role": m["role"],
+        "tokens": m["tokens"],
+        "tokens_total": m["tokens_total"],
+        "cost": m["cost"],
+        "tool_output_chars": m["tool_output_chars"],
+        "text_chars": m["text_chars"],
+        "reasoning_chars": m["reasoning_chars"],
+    } for m in ranked[:limit]]
+
+
+# ---------------------------------------------------------------------------
+# optional skill-aware plugin layer
+# ---------------------------------------------------------------------------
+
+FLAG_RE = re.compile(
+    r"(?<![\w-])(--[A-Za-z0-9][\w-]*)(?:[ =]"
+    r"(?:\"([^\"]*)\"|'([^']*)'|([^\s;&|]+)))?")
+SCRIPT_RE = re.compile(r"(?:^|[\s/])(scripts/[A-Za-z0-9_]+\.py)")
+
+
+def load_skill_info(skill_dir: str) -> dict:
+    info = {
+        "skill_dir": os.path.abspath(skill_dir),
+        "exists": os.path.isdir(skill_dir),
+        "version": None,
+        "scripts": [],
+        "references": [],
+        "assets": [],
+        "skill_md_chars": 0,
+        "readme_chars": 0,
+    }
+    if not info["exists"]:
+        return info
+    skill_md = os.path.join(skill_dir, "SKILL.md")
+    if os.path.isfile(skill_md):
+        text = open(skill_md, "r", encoding="utf-8", errors="replace").read()
+        info["skill_md_chars"] = len(text)
+        m = re.search(r"(?m)^version:\s*[\"']?([^\"'\n]+)", text)
+        if m:
+            info["version"] = m.group(1).strip()
+    readme = os.path.join(skill_dir, "README.md")
+    if os.path.isfile(readme):
+        info["readme_chars"] = os.path.getsize(readme)
+    for sub, key in (("scripts", "scripts"), ("references", "references"),
+                     ("assets", "assets")):
+        folder = os.path.join(skill_dir, sub)
+        if os.path.isdir(folder):
+            info[key] = sorted(os.listdir(folder))
+    return info
+
+
+def _flags_in_segment(segment: str) -> dict:
+    flags = {}
+    for m in FLAG_RE.finditer(segment):
+        name = m.group(1)
+        value = m.group(2) if m.group(2) is not None else (
+            m.group(3) if m.group(3) is not None else m.group(4))
+        flags[name] = value if value is not None else True
+    return flags
+
+
+def _is_skill_doc(path: str) -> bool:
+    p = (path or "").replace("\\", "/")
+    base = os.path.basename(p)
+    return (base in ("SKILL.md", "README.md", "CHANGELOG.md", "PROGRESS.md",
+                     "feedback.md")
+            or "/references/" in p or p.startswith("references/")
+            or "/assets/" in p or p.startswith("assets/")
+            or "/skills/" in p or p.startswith("skills/"))
+
+
+def _is_artifact(path: str) -> bool:
+    p = (path or "").replace("\\", "/")
+    base = os.path.basename(p)
+    if base in ("blueprint_skeleton.json", "fill.json", "intake.json",
+                "form.json", "song.report.json", "song.validation.abc",
+                "song.abc", "song.mid"):
+        return True
+    if re.search(r"\.(?:abc|mid|json)$", p) and (
+            "/work/" in p or p.startswith("work/") or "/out/" in p
+            or p.startswith("out/")):
+        return True
+    return False
+
+
+def analyze_skill(events: list[dict], full_store: dict, skill_dir: str) -> dict:
+    skill = load_skill_info(skill_dir)
+    scripts = set(skill.get("scripts") or [])
+    script_calls: list[dict] = []
+    doc_reads: list[dict] = []
+    artifact_writes: list[dict] = []
+    hand_written_abc: list[dict] = []
+    direct_abc_edits: list[dict] = []
+    compile_invocations: list[dict] = []
+    inspect_invocations: list[dict] = []
+    validator_lines: list[dict] = []
+
+    read_seen = set()
+    write_seen = set()
+
+    for ev in events:
+        idx = ev["index"]
+        full = full_store.get(idx, {})
+        command = full.get("command", "")
+        input_text = full.get("input", "")
+        output = full.get("output", "")
+        error = full.get("error", "")
+        all_text = "\n".join(x for x in (command, input_text, output, error) if x)
+        tags = []
+        scripts_here = []
+        refs_here = []
+        assets_here = []
+
+        # Script calls: search the command, then parse flags per command segment.
+        segments = [s for s in re.split(r"(?:&&|\|\||;|\n)", command) if s.strip()]
+        for seg in segments:
+            for m in SCRIPT_RE.finditer(seg):
+                script = os.path.basename(m.group(1))
+                flags = _flags_in_segment(seg)
+                scripts_here.append(script)
+                call = {
+                    "event_index": idx,
+                    "message_id": ev.get("message_id"),
+                    "script": script,
+                    "flags": flags,
+                    "argv": one_line(seg.strip(), 300),
+                    "status": ev.get("status"),
+                }
+                script_calls.append(call)
+                if script == "compile_abc.py":
+                    compile_invocations.append({
+                        "event_index": idx, "flags": flags,
+                        "check": bool(flags.get("--check")),
+                        "full": bool(flags.get("-o") or flags.get("--out")),
+                        "argv": one_line(seg.strip(), 260),
+                    })
+                if script == "validate_and_inspect.py":
+                    inspect_invocations.append({
+                        "event_index": idx, "argv": one_line(seg.strip(), 260),
+                    })
+                tags.append(f"script:{script}")
+                if flags.get("--check"):
+                    tags.append("dry-run")
+        if scripts_here:
+            ev["skill_scripts"] = scripts_here
+
+        for m in re.finditer(r"references/([A-Za-z0-9_.-]+\.md)", all_text):
+            refs_here.append(m.group(1))
+        for m in re.finditer(r"assets/([A-Za-z0-9_.-]+)", all_text):
+            assets_here.append(m.group(1))
+        if refs_here:
+            ev["skill_references"] = sorted(set(refs_here))
+        if assets_here:
+            ev["skill_assets"] = sorted(set(assets_here))
+        for name in sorted(set(refs_here)):
+            tags.append(f"ref:{name}")
+        for name in sorted(set(assets_here)):
+            tags.append(f"asset:{name}")
+
+        # Files read/written detected by the generic layer.
+        for path in ev.get("files_read") or []:
+            if _is_skill_doc(path):
+                key = (idx, path)
+                if key not in read_seen:
+                    read_seen.add(key)
+                    doc_reads.append({
+                        "event_index": idx,
+                        "path": path,
+                        "via": "read",
+                        "kind": ("skill" if os.path.basename(path) == "SKILL.md"
+                                 else "reference" if "/references/" in path
+                                 else "asset" if "/assets/" in path
+                                 else "doc"),
+                    })
+                tags.append(f"read:{os.path.basename(path)}")
+        for path in ev.get("files_written") or []:
+            if _is_artifact(path):
+                key = (idx, path)
+                if key not in write_seen:
+                    write_seen.add(key)
+                    artifact_writes.append({
+                        "event_index": idx,
+                        "path": path,
+                        "via": "tool",
+                    })
+                tags.append(f"write:{os.path.basename(path)}")
+
+        # Hand-written ABC: direct content writes, not compiler output copies.
+        if command:
+            if re.search(r"(?:cat|tee|printf|echo)\b[^\n]*>{1,2}\s*\S+\.abc", command) \
+                    or re.search(r"\bopen\(\s*['\"][^'\"]+\.abc['\"]\s*,\s*['\"][wa+]", command):
+                hand_written_abc.append({
+                    "event_index": idx,
+                    "reason": "shell wrote directly to a .abc file",
+                    "command": one_line(command, 260),
+                })
+            if re.search(r"\bsed\s+-i[^\n]*\.abc", command):
+                direct_abc_edits.append({
+                    "event_index": idx,
+                    "reason": "sed -i edited a .abc file",
+                    "command": one_line(command, 260),
+                })
+        if is_write_tool(ev.get("tool_name") or ""):
+            for path in extract_paths_from_input_text(input_text):
+                if path.lower().endswith(".abc"):
+                    hand_written_abc.append({
+                        "event_index": idx,
+                        "reason": f"{ev.get('tool_name')} wrote a .abc file directly",
+                        "command": one_line(path, 200),
+                    })
+
+        if output:
+            for line in output.splitlines():
+                stripped = line.strip()
+                if not stripped or len(stripped) > 500:
+                    continue
+                if re.search(r"\b(?:TARGET|DURATION|CRAFT|VARIETY|PACE|ERRORS|"
+                             r"WARNINGS|CHECK FAILED|CHECK OK|FLAGS)\b", stripped):
+                    kind = "other"
+                    if "CHECK FAILED" in stripped or re.search(
+                            r"\b(?:bar_sum|syl_mismatch|no_syl|range|grid|bad_|"
+                            r"breath_space|DURATION unrepresentable)\b", stripped):
+                        kind = "hard"
+                    elif stripped.startswith("TARGET") or "TARGET edited" in stripped:
+                        kind = "target"
+                    elif "DURATION" in stripped:
+                        kind = "duration"
+                    elif "CRAFT" in stripped:
+                        kind = "craft"
+                    elif "VARIETY" in stripped:
+                        kind = "variety"
+                    elif "PACE" in stripped:
+                        kind = "pace"
+                    validator_lines.append({
+                        "event_index": idx,
+                        "kind": kind,
+                        "line": stripped,
+                    })
+
+        if tags:
+            ev.setdefault("skill_tags", [])
+            for tag in tags:
+                if tag not in ev["skill_tags"]:
+                    ev["skill_tags"].append(tag)
+
+    # de-duplicate validator lines while preserving first occurrence
+    seen_lines = set()
+    unique_validator = []
+    for item in validator_lines:
+        key = (item["event_index"], item["line"])
+        if key in seen_lines:
+            continue
+        seen_lines.add(key)
+        unique_validator.append(item)
+
+    script_counts = collections.Counter(c["script"] for c in script_calls)
+    phases = build_skill_phases(events, script_calls, compile_invocations,
+                                inspect_invocations)
+
+    return {
+        "skill": skill,
+        "script_calls": script_calls,
+        "script_counts": dict(script_counts),
+        "doc_reads": doc_reads,
+        "artifact_writes": artifact_writes,
+        "hand_written_abc": hand_written_abc,
+        "direct_abc_edits": direct_abc_edits,
+        "compile_invocations": compile_invocations,
+        "inspect_invocations": inspect_invocations,
+        "validator_lines": unique_validator,
+        "phases": phases,
+    }
+
+
+def build_skill_phases(events: list[dict], script_calls: list[dict],
+                       compiles: list[dict], inspects: list[dict]) -> list[dict]:
+    def first(pred, default=None):
+        for ev in events:
+            if pred(ev):
+                return ev["index"]
+        return default
+
+    intake = first(lambda e: any(
+        c["event_index"] == e["index"] and c["script"] == "intake_lyrics.py"
+        for c in script_calls))
+    authoring = first(lambda e: any(
+        c["event_index"] == e["index"] and c["script"] == "author_fill.py"
+        for c in script_calls) or "build_fill" in (e.get("command") or "")
+        or "fill.json" in (e.get("files_written") or []))
+    compile_check = None
+    for c in compiles:
+        if c.get("check"):
+            compile_check = c["event_index"]
+            break
+    first_compile = compiles[0]["event_index"] if compiles else None
+    first_inspect = inspects[0]["event_index"] if inspects else None
+    patch = None
+    if first_inspect is not None:
+        for ev in events:
+            if ev["index"] <= first_inspect:
+                continue
+            if any(p in (ev.get("files_written") or []) for p in
+                   ("work/fill.json", "fill.json", "work/blueprint_skeleton.json",
+                    "blueprint_skeleton.json")) or any(
+                    s in (ev.get("skill_scripts") or [])
+                    for s in ("rhythmize.py", "craft_pitch.py")):
+                patch = ev["index"]
+                break
+
+    text_events = [e for e in events if e.get("event_type") == "text"]
+    user_events = [e for e in events if e.get("event_type") == "user_message"]
+    final_start = None
+    packaging_start = None
+    if len(text_events) >= 2:
+        final_start = text_events[-2]["index"]
+        packaging_start = (user_events[1]["index"] if len(user_events) >= 2
+                           else text_events[-1]["index"])
+    elif text_events:
+        final_start = text_events[-1]["index"]
+    if final_start is None:
+        final_start = len(events)
+
+    total = len(events)
+    bounds = []
+    if intake is None:
+        intake = 0
+    bounds.append(("orientation", 0, max(0, intake)))
+    if authoring is None:
+        authoring = compile_check if compile_check is not None else final_start
+    bounds.append(("intake_and_design", intake, max(intake, authoring)))
+    if compile_check is None:
+        compile_check = first_compile if first_compile is not None else final_start
+    bounds.append(("blueprint_authoring", authoring, max(authoring, compile_check)))
+    if patch is None:
+        patch = final_start
+    bounds.append(("compile_and_inspect", compile_check, max(compile_check, patch)))
+    bounds.append(("patch_rounds", patch, max(patch, final_start)))
+    if packaging_start is not None and packaging_start >= final_start:
+        bounds.append(("final_answer", final_start, packaging_start))
+        bounds.append(("packaging", packaging_start, total))
+    else:
+        bounds.append(("final_answer", final_start, total))
+
+    phases = []
+    for name, start, end in bounds:
+        start = max(0, min(start, total))
+        end = max(start, min(end, total))
+        if start == end and phases:
+            continue
+        phases.append({"name": name, "start_event": start,
+                       "end_event_exclusive": end})
+    return phases
+
+
+def phase_stats(events: list[dict], message_records: list[dict],
+                phases: list[dict]) -> list[dict]:
+    first_event_for_message = {}
+    for m in message_records:
+        if m.get("event_indices"):
+            first_event_for_message[m["message_index"]] = m["event_indices"][0]
+    out = []
+    for phase in phases:
+        start = phase["start_event"]
+        end = phase["end_event_exclusive"]
+        mids = sorted({ev["message_index"] for ev in events[start:end]})
+        msgs = [m for m in message_records if m["message_index"] in mids]
+        tok = {k: sum(int(m["tokens"].get(k) or 0) for m in msgs)
+               for k in ("input", "output", "reasoning", "cache_read", "cache_write")}
+        tools = [e for e in events[start:end] if e.get("event_type") == "tool"]
+        errors = [e for e in tools if e.get("status") in ("error", "failed")]
+        durations = [m["duration_ms"] for m in msgs if m.get("duration_ms")]
+        out.append({
+            "name": phase["name"],
+            "start_event": start,
+            "end_event_exclusive": end,
+            "message_count": len(msgs),
+            "tool_calls": len(tools),
+            "errors": len(errors),
+            "tokens": tok,
+            "tokens_total": sum(tok.values()),
+            "cost": sum(float(m.get("cost") or 0) for m in msgs),
+            "message_duration_ms": sum(durations),
+            "tool_output_chars": sum(int(e.get("output_chars") or 0) for e in tools),
+            "reasoning_chars": sum(int(e.get("output_chars") or 0)
+                                   for e in events[start:end]
+                                   if e.get("event_type") == "reasoning"),
+        })
+    return out
+
+
+def fallback_phases(events: list[dict]) -> list[dict]:
+    total = len(events)
+    first_verify = None
+    for ev in events:
+        if ev.get("event_type") == "tool" and re.search(
+                r"\b(test|pytest|compile|lint|validate|check|inspect)\b",
+                (ev.get("command") or "") + " " + (ev.get("tool_name") or ""), re.I):
+            first_verify = ev["index"]
+            break
+    if first_verify is None:
+        first_verify = int(total * 0.8)
+    text_events = [e for e in events if e.get("event_type") == "text"]
+    final_start = text_events[-1]["index"] if text_events else total
+    phases = [
+        {"name": "exploration", "start_event": 0, "end_event_exclusive": max(1, first_verify)},
+        {"name": "working", "start_event": max(1, first_verify),
+         "end_event_exclusive": max(first_verify, final_start)},
+        {"name": "final_answer", "start_event": final_start,
+         "end_event_exclusive": total},
+    ]
+    return [p for p in phases if p["end_event_exclusive"] > p["start_event"]]
+
+
+
+# ---------------------------------------------------------------------------
+# blob selection and output writers
+# ---------------------------------------------------------------------------
+
+
+def select_blobs(events: list[dict], full_store: dict,
+                 skill_analysis: Optional[dict]) -> list[dict]:
+    """Pick artifacts worth preserving in full, with a human-readable reason."""
+    chosen: list[dict] = []
+    seen: set[int] = set()
+
+    def add(idx: int, reason: str, kind: str) -> None:
+        if idx in seen:
+            return
+        full = full_store.get(idx, {})
+        if not (full.get("output") or full.get("input") or full.get("command")):
+            return
+        seen.add(idx)
+        ev = events[idx]
+        chosen.append({
+            "event_index": idx,
+            "reason": reason,
+            "kind": kind,
+            "tool_name": ev.get("tool_name"),
+            "output_chars": ev.get("output_chars"),
+            "input_chars": ev.get("input_chars"),
+            "command": one_line(ev.get("command"), 200),
+        })
+
+    # The final assistant text (the deliverable answer).
+    text_events = [e for e in events if e.get("event_type") == "text"]
+    if text_events:
+        add(text_events[-1]["index"], "final assistant answer (full text)", "answer")
+        if len(text_events) > 1:
+            add(text_events[-2]["index"], "penultimate assistant answer", "answer")
+
+    # Skill inputs/documents mentioned in the session.
+    if skill_analysis:
+        for item in skill_analysis.get("doc_reads") or []:
+            add(item["event_index"], f"skill doc read: {item['path']}", "doc")
+        for item in skill_analysis.get("artifact_writes") or []:
+            add(item["event_index"], f"artifact written: {item['path']}", "artifact")
+
+    # Large tool outputs that likely contain the final ABC / validator report.
+    for ev in sorted((e for e in events if e.get("event_type") == "tool"),
+                     key=lambda e: (e.get("output_chars") or 0), reverse=True)[:6]:
+        idx = ev["index"]
+        out = full_store.get(idx, {}).get("output", "")
+        if re.search(r"^(?:X:|%ABC|T:)|abc2midi|CHECK|VALIDATION|TARGET|CRAFT",
+                     out, re.M):
+            add(idx, "tool output containing ABC/validation signal", "tool-output")
+
+    # Error outputs.
+    for ev in events:
+        if ev.get("event_type") == "tool" and (
+                ev.get("status") in ("error", "failed") or ev.get("error_chars")):
+            add(ev["index"], "tool error output", "error")
+
+    # Very large inputs (authoring scripts emitted via heredoc / write).
+    for ev in sorted((e for e in events if e.get("event_type") == "tool"),
+                     key=lambda e: (e.get("input_chars") or 0), reverse=True)[:3]:
+        if (ev.get("input_chars") or 0) > 2000:
+            add(ev["index"], "large tool input (generated script/content)", "tool-input")
+
+    chosen.sort(key=lambda c: c["event_index"])
+    return chosen
+
+
+def write_blobs(out_dir: str, full_store: dict, blobs: list[dict]) -> list[dict]:
+    blob_dir = os.path.join(out_dir, "blobs")
+    os.makedirs(blob_dir, exist_ok=True)
+    manifest = []
+    for item in blobs:
+        idx = item["event_index"]
+        full = full_store.get(idx, {})
+        parts = []
+        if full.get("command"):
+            parts.append("### command\n" + full["command"])
+        if full.get("input"):
+            parts.append("### input\n" + full["input"])
+        if full.get("output"):
+            parts.append("### output\n" + full["output"])
+        if full.get("error"):
+            parts.append("### error\n" + full["error"])
+        body = "\n\n".join(parts) if parts else "(empty)"
+        name = f"e{idx:04d}_{item['kind']}.txt"
+        path = os.path.join(blob_dir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        entry = dict(item)
+        entry["blob"] = f"blobs/{name}"
+        entry["bytes"] = len(body.encode("utf-8"))
+        manifest.append(entry)
+    return manifest
+
+
+def build_stats(info: dict, fmt: dict, parsed: dict, reads: list[dict],
+                writes: list[dict], shells: list[dict], loops: list[dict],
+                retries: list[dict], large: list[dict], top_msgs: list[dict],
+                skill_analysis: Optional[dict], phases: list[dict],
+                phase_stats_list: list[dict]) -> dict:
+    events = parsed["events"]
+    messages = parsed["message_records"]
+    session_tokens = normalize_tokens(info.get("tokens") if isinstance(info, dict) else None)
+    token_keys = ("input", "output", "reasoning", "cache_read", "cache_write")
+    computed_tokens = {k: sum(int(m["tokens"].get(k) or 0) for m in messages)
+                       for k in token_keys}
+    roles = collections.Counter(m["role"] for m in messages)
+    part_types = collections.Counter(e.get("part_type") for e in events)
+    event_types = collections.Counter(e.get("event_type") for e in events)
+    tool_names = collections.Counter(e["tool_name"] for e in events
+                                     if e.get("event_type") == "tool")
+    tool_status = collections.Counter(e.get("status") for e in events
+                                      if e.get("event_type") == "tool")
+    costs = [float(m.get("cost") or 0) for m in messages]
+    created = [m["created_ms"] for m in messages if isinstance(m.get("created_ms"), (int, float))]
+    completed = [m["completed_ms"] for m in messages
+                 if isinstance(m.get("completed_ms"), (int, float))]
+    wall_ms = (max(completed) - min(created)) if created and completed else 0
+    tool_durations = [e["duration_ms"] for e in events
+                      if e.get("event_type") == "tool" and e.get("duration_ms")]
+    msg_durations = [m["duration_ms"] for m in messages if m.get("duration_ms")]
+
+    return {
+        "parser_version": SCRIPT_VERSION,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "input": {
+            "format": fmt,
+            "session_id": info.get("id") if isinstance(info, dict) else None,
+            "session_title": info.get("title") if isinstance(info, dict) else None,
+            "directory": info.get("directory") if isinstance(info, dict) else None,
+            "agent": info.get("agent") if isinstance(info, dict) else None,
+            "model": info.get("model") if isinstance(info, dict) else None,
+            "info_keys": sorted(info.keys()) if isinstance(info, dict) else [],
+            "session_time": info.get("time") if isinstance(info, dict) else None,
+        },
+        "counts": {
+            "messages": len(messages),
+            "events": len(events),
+            "roles": dict(roles),
+            "part_types": dict(part_types),
+            "event_types": dict(event_types),
+            "tool_calls": sum(1 for e in events if e.get("event_type") == "tool"),
+            "tool_names": dict(tool_names),
+            "tool_status": dict(tool_status),
+            "errors": len(parsed["errors"]),
+            "unrecognized_parts": len(parsed["unrecognized_parts"]),
+            "malformed_messages": len(parsed["malformed_messages"]),
+            "files_read": len(reads),
+            "files_written": len(writes),
+            "shell_commands": len(shells),
+            "loop_groups": len(loops),
+            "retry_after_error": len(retries),
+        },
+        "tokens": {
+            "session_reported": session_tokens,
+            "computed_from_messages": computed_tokens,
+            "session_total": tokens_total(session_tokens),
+            "computed_total": tokens_total(computed_tokens),
+            "reasoning_share_of_output": round(
+                computed_tokens["reasoning"] /
+                max(1, computed_tokens["output"] + computed_tokens["reasoning"]), 4),
+        },
+        "cost": {
+            "total": round(sum(costs), 6),
+            "nonzero_messages": sum(1 for c in costs if c),
+        },
+        "timing": {
+            "wall_clock_ms": wall_ms,
+            "wall_clock_human": fmt_duration(wall_ms),
+            "first_message": ms_to_iso(min(created)) if created else "",
+            "last_completion": ms_to_iso(max(completed)) if completed else "",
+            "sum_tool_duration_ms": sum(tool_durations),
+            "sum_message_duration_ms": sum(msg_durations),
+            "tool_duration_p50_ms": int(statistics.median(tool_durations)) if tool_durations else 0,
+            "tool_duration_max_ms": max(tool_durations) if tool_durations else 0,
+        },
+        "phases": phase_stats_list,
+        "top_messages_by_tokens": top_msgs,
+        "largest_tool_outputs": large,
+        "files_read": reads,
+        "files_written": writes,
+        "repeated_tool_calls": loops,
+        "retries_after_error": retries,
+        "errors": parsed["errors"],
+        "unrecognized_parts": parsed["unrecognized_parts"],
+        "malformed_messages": parsed["malformed_messages"],
+        "skill": skill_analysis,
+        "blobs": None,  # filled by caller
+    }
+
+
+def write_timeline(out_dir: str, events: list[dict], full_store: dict,
+                   phases: list[dict], max_chars: int) -> None:
+    def phase_for(idx: int) -> str:
+        for p in phases:
+            if p["start_event"] <= idx < p["end_event_exclusive"]:
+                return p["name"]
+        return "?"
+
+    lines = ["# Timeline", ""]
+    lines.append(f"Events: {len(events)}  |  "
+                 f"Generated by parser v{SCRIPT_VERSION}")
+    lines.append("")
+    lines.append("Format: `[event] time role/tool status — preview`")
+    lines.append("")
+    current_phase = None
+    for ev in events:
+        ph = phase_for(ev["index"])
+        if ph != current_phase:
+            lines.append("")
+            lines.append(f"## Phase: {ph} (events "
+                         f"{next(p['start_event'] for p in phases if p['name'] == ph)}"
+                         f"–{next(p['end_event_exclusive'] for p in phases if p['name'] == ph) - 1})")
+            lines.append("")
+            current_phase = ph
+        ts = ev.get("timestamp") or ""
+        clock = ts[11:19] if len(ts) >= 19 else "--:--:--"
+        role = ev.get("role")
+        etype = ev.get("event_type")
+        status = ev.get("status")
+        dur = fmt_duration(ev.get("duration_ms"))
+        head = f"[{ev['index']:>3}] {clock} {role}/{etype}"
+        if ev.get("tool_name"):
+            head += f" {ev['tool_name']}"
+        if status:
+            head += f" {status}"
+        flag = "!"
+        if etype in ("tool",) and status in ("error", "failed"):
+            head += f"  {flag}"
+        if dur:
+            head += f"  ({dur})"
+        lines.append(head)
+        if etype == "user_message":
+            preview = truncate(ev.get("output"), min(max_chars, 360)).replace("\n", " ")
+            lines.append(f"    user: {preview}")
+            if ev.get("files_count"):
+                names = ", ".join(str(f.get("name")) for f in ev.get("files") or [])
+                lines.append(f"    files({ev['files_count']}): {names[:200]}")
+        elif etype == "text":
+            preview = truncate(ev.get("output"), min(max_chars, 500)).replace("\n", " ")
+            lines.append(f"    text: {preview}")
+        elif etype == "reasoning":
+            preview = truncate(ev.get("output"), min(max_chars, 300)).replace("\n", " ")
+            lines.append(f"    reasoning: {preview}")
+        elif etype == "tool":
+            cmd = ev.get("command") or ""
+            if cmd:
+                lines.append("    cmd: " + one_line(cmd, 240))
+            if ev.get("output_chars"):
+                outp = truncate(ev.get("output"), min(max_chars, 300)).replace("\n", " ")
+                lines.append(f"    out({ev['output_chars']}c): {outp}")
+            if ev.get("error"):
+                lines.append(f"    error: {one_line(ev.get('error'), 240)}")
+            for tag in ev.get("skill_tags") or []:
+                lines.append(f"    tag: {tag}")
+        elif etype == "idle":
+            lines.append(f"    idle: {one_line(ev.get('output'), 200)}")
+        elif etype in ("unrecognized", "assistant_empty", "compaction", "patch", "file"):
+            preview = truncate(ev.get("output"), min(max_chars, 300)).replace("\n", " ")
+            lines.append(f"    {etype}: {preview}")
+        lines.append("")
+    with open(os.path.join(out_dir, "timeline.md"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+
+
+def write_events_jsonl(out_dir: str, events: list[dict]) -> None:
+    # JSONL omits the `output` truncation marker formatting x already applied; fine.
+    with open(os.path.join(out_dir, "events.jsonl"), "w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+
+def write_json(path: str, obj: Any) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+
+
+# ---------------------------------------------------------------------------
+# report generation (generic; the seven analysis questions)
+# ---------------------------------------------------------------------------
+
+
+def _cell(value: Any, limit: int = 80) -> str:
+    text = one_line(value, limit)
+    return text.replace("|", "\\|")
+
+
+def build_report(stats: dict, events: list[dict], phases: list[dict],
+                 phase_stats_list: list[dict], blobs: list[dict]) -> str:
+    counts = stats["counts"]
+    tokens = stats["tokens"]
+    timing = stats["timing"]
+    skill = stats.get("skill")
+    L: list[str] = []
+    L.append("# Session analysis report")
+    L.append("")
+    L.append(f"- Parser: v{SCRIPT_VERSION}; generated {stats['generated_at']}")
+    L.append(f"- Session: `{stats['input'].get('session_id')}`")
+    L.append(f"- Directory: `{stats['input'].get('directory')}`")
+    L.append(f"- Export format: `{stats['input']['format'].get('shape')}` "
+             f"({stats['input']['format'].get('file_size')} bytes)")
+    L.append(f"- Messages: {counts['messages']}; events: {counts['events']}; "
+             f"tool calls: {counts['tool_calls']}; errors: {counts['errors']}")
+    L.append(f"- Tokens (computed): {human_int(tokens['computed_total'])} "
+             f"(in {human_int(tokens['computed_from_messages']['input'])}, "
+             f"out {human_int(tokens['computed_from_messages']['output'])}, "
+             f"reasoning {human_int(tokens['computed_from_messages']['reasoning'])}, "
+             f"cache-read {human_int(tokens['computed_from_messages']['cache_read'])})")
+    L.append(f"- Cost recorded: {stats['cost']['total']}")
+    L.append(f"- Wall clock: {timing['wall_clock_human'] or 'unknown'}")
+    L.append("")
+
+    L.append("## 1. Narrative summary")
+    L.append("")
+    if stats.get("skill"):
+        L.append(f"Skill plugin active for `{skill['skill'].get('skill_dir')}` "
+                 f"(SKILL.md version `{skill['skill'].get('version')}`).")
+        L.append("")
+    L.append("Phase boundaries:")
+    L.append("")
+    L.append("| Phase | Events | Messages | Tools | Errors | Tokens | Wall |")
+    L.append("|---|---|---|---|---|---|---|")
+    for p in phase_stats_list:
+        L.append(f"| {p['name']} | {p['start_event']}–{p['end_event_exclusive'] - 1} | "
+                 f"{p['message_count']} | {p['tool_calls']} | {p['errors']} | "
+                 f"{human_int(p['tokens_total'])} | {fmt_duration(p['message_duration_ms'])} |")
+    L.append("")
+    # Bounded narrative: user asks + first few text previews.
+    users = [e for e in events if e.get("event_type") == "user_message"]
+    L.append("User requests (bounded):")
+    L.append("")
+    for e in users:
+        L.append(f"- `[{e['index']}]` {one_line(e.get('output'), 240)}")
+    L.append("")
+    texts = [e for e in events if e.get("event_type") == "text"]
+    L.append("Assistant text turns (bounded):")
+    L.append("")
+    for e in texts:
+        L.append(f"- `[{e['index']}]` {one_line(e.get('output'), 240)}")
+    L.append("")
+
+    L.append("## 2. Workflow conformance")
+    L.append("")
+    if skill:
+        L.append("Detected skill script invocations:")
+        L.append("")
+        if skill.get("script_counts"):
+            L.append("| Script | Count |")
+            L.append("|---|---|")
+            for name, n in sorted(skill["script_counts"].items()):
+                L.append(f"| `{name}` | {n} |")
+        else:
+            L.append("_No skill scripts detected in shell commands._")
+        L.append("")
+        L.append("Skill documents read:")
+        L.append("")
+        if skill.get("doc_reads"):
+            for d in skill["doc_reads"]:
+                L.append(f"- `[{d['event_index']}]` {d['kind']}: `{d['path']}`")
+        else:
+            L.append("_None detected._")
+        L.append("")
+        L.append("Compiler/inspection invocations:")
+        L.append("")
+        collect = (skill.get("compile_invocations") or []) + \
+                  (skill.get("inspect_invocations") or [])
+        if collect:
+            for c in collect:
+                L.append(f"- `[{c['event_index']}]` {one_line(c.get('argv'), 200)}")
+        else:
+            L.append("_None detected._")
+        L.append("")
+        if skill.get("hand_written_abc") or skill.get("direct_abc_edits"):
+            L.append("Suspicious direct ABC manipulation (bypassing the compiler):")
+            L.append("")
+            for item in (skill.get("hand_written_abc") or []) + \
+                        (skill.get("direct_abc_edits") or []):
+                L.append(f"- `[{item['event_index']}]` {item['reason']}")
+            L.append("")
+    else:
+        L.append("_No `--skill-dir` supplied; skill conformance not assessed._")
+        L.append("")
+
+    L.append("## 3. Decision quality signals")
+    L.append("")
+    loops = stats.get("repeated_tool_calls") or []
+    L.append(f"- Repeated/near-repeated tool groups: {len(loops)}")
+    for g in loops[:8]:
+        L.append(f"  - {g['kind']} x{g['count']} {g['tool_name']}: "
+                 f"events {g['event_indices'][:10]} — {one_line(g.get('sample'), 160)}")
+    L.append(f"- Tool retries after an error: {len(stats.get('retries_after_error') or [])}")
+    for r in (stats.get("retries_after_error") or [])[:8]:
+        L.append(f"  - error@[{r['error_event_index']}] -> next@[{r['next_event_index']}] "
+                 f"{r['next_tool']}: {one_line(r.get('next_action'), 140)}")
+    L.append("")
+
+    L.append("## 4. Token and cost accounting")
+    L.append("")
+    L.append("| Bucket | Value |")
+    L.append("|---|---|")
+    for k in ("input", "output", "reasoning", "cache_read", "cache_write"):
+        L.append(f"| computed {k} | {human_int(tokens['computed_from_messages'][k])} |")
+        L.append(f"| session-reported {k} | "
+                 f"{human_int(tokens['session_reported'].get(k, 0))} |")
+    L.append("")
+    L.append("Top messages by tokens:")
+    L.append("")
+    L.append("| msg | role | total | out | reasoning | cache-read | tool-out chars |")
+    L.append("|---|---|---|---|---|---|---|")
+    for m in (stats.get("top_messages_by_tokens") or [])[:10]:
+        t = m["tokens"]
+        L.append(f"| {m['message_index']} | {m['role']} | {human_int(m['tokens_total'])} | "
+                 f"{human_int(t['output'])} | {human_int(t['reasoning'])} | "
+                 f"{human_int(t['cache_read'])} | {human_int(m['tool_output_chars'])} |")
+    L.append("")
+
+    L.append("## 5. Friction and failures")
+    L.append("")
+    L.append(f"- Recorded errors: {len(stats.get('errors') or [])}")
+    for err in (stats.get("errors") or [])[:12]:
+        L.append(f"  - `[{err['event_index']}]` {err.get('tool_name')} "
+                 f"{err.get('status')}: {one_line(err.get('error'), 200)}")
+    L.append("")
+    L.append("Largest tool outputs (potential context bloat):")
+    L.append("")
+    for o in (stats.get("largest_tool_outputs") or [])[:6]:
+        L.append(f"- `[{o['event_index']}]` {o['tool_name']} {o['output_chars']}c: "
+                 f"{one_line(o.get('command'), 140)}")
+    L.append("")
+    L.append(f"- Unrecognized parts: {counts['unrecognized_parts']}")
+    L.append(f"- Malformed messages: {counts['malformed_messages']}")
+    L.append("")
+
+    L.append("## 6. Quality hypotheses")
+    L.append("")
+    L.append("_These are prompts for human review, not verdicts._")
+    L.append("- **[inferred]** Check whether metric-driven rewrites changed musical intent.")
+    L.append("- **[inferred]** Check whether validator passes (TARGET/CRAFT) were chased "
+             "at the expense of line-level craft.")
+    L.append("- **[inferred]** Look for manual file edits that bypass the skill's compiler.")
+    L.append("- **[inferred]** High cache-read share suggests long agent loops; inspect "
+             "repeated context.")
+    L.append("")
+
+    L.append("## 7. Observability gaps")
+    L.append("")
+    L.append(f"- Session-reported tokens present: "
+             f"{'yes' if tokens['session_total'] else 'no'}")
+    L.append(f"- Cost present and non-zero: "
+             f"{'yes' if stats['cost']['nonzero_messages'] else 'no'}")
+    L.append(f"- Idle/finish outcomes present: "
+             f"{counts['roles'].get('idle', 0)} idle messages")
+    L.append("- Whether final artifacts actually satisfy the original brief cannot be "
+             "verified from the transcript alone; inspect the blobs.")
+    L.append("")
+
+    L.append("## Appendix: preserved blobs")
+    L.append("")
+    if blobs:
+        L.append("| Event | Kind | Reason | File | Bytes |")
+        L.append("|---|---|---|---|---|")
+        for b in blobs:
+            L.append(f"| {b['event_index']} | {b['kind']} | {_cell(b['reason'], 60)} | "
+                     f"`{b['blob']}` | {human_int(b['bytes'])} |")
+    else:
+        L.append("_No blobs selected._")
+    L.append("")
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------------------
+# orchestration
+# ---------------------------------------------------------------------------
+
+
+def run(path: str, out_dir: str, max_chars: int = DEFAULT_MAX_CHARS,
+        skill_dir: Optional[str] = None, do_redact: bool = True,
+        quiet: bool = False) -> dict:
+    os.makedirs(out_dir, exist_ok=True)
+    info, messages, fmt = load_export(path)
+    parsed = parse_session(info, messages, fmt, path, max_chars, do_redact)
+    events = parsed["events"]
+    full_store = parsed["full_store"]
+
+    reads, writes = detect_files(events, full_store)
+    shells = detect_shell_commands(events, full_store)
+    loops = detect_loops(events, full_store)
+    retries = detect_retries(events, parsed["errors"], full_store)
+    large = detect_large_outputs(events)
+    top_msgs = top_messages(parsed["message_records"])
+
+    skill_analysis = None
+    if skill_dir:
+        skill_analysis = analyze_skill(events, full_store, skill_dir)
+        phases = skill_analysis["phases"]
+    else:
+        phases = fallback_phases(events)
+    pstats = phase_stats(events, parsed["message_records"], phases)
+
+    blobs = select_blobs(events, full_store, skill_analysis)
+    blob_manifest = write_blobs(out_dir, full_store, blobs)
+
+    stats = build_stats(info, fmt, parsed, reads, writes, shells, loops, retries,
+                        large, top_msgs, skill_analysis, phases, pstats)
+    stats["blobs"] = blob_manifest
+    stats["phases"] = pstats
+
+    write_timeline(out_dir, events, full_store, phases, max_chars)
+    write_events_jsonl(out_dir, events)
+    write_json(os.path.join(out_dir, "stats.json"), stats)
+    report = build_report(stats, events, phases, pstats, blob_manifest)
+    with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fh:
+        fh.write(report)
+
+    if not quiet:
+        print(f"wrote {out_dir}/timeline.md ({len(events)} events)")
+        print(f"wrote {out_dir}/events.jsonl")
+        print(f"wrote {out_dir}/stats.json")
+        print(f"wrote {out_dir}/report.md")
+        print(f"wrote {out_dir}/blobs/ ({len(blob_manifest)} artifacts)")
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# self test
+# ---------------------------------------------------------------------------
+
+
+def make_selftest_export() -> dict:
+    """A synthetic mini-export that exercises tolerance paths."""
+    return {
+        "info": {
+            "id": "ses_selftest",
+            "title": "selftest",
+            "directory": "/tmp/selftest",
+            "agent": "build",
+            "tokens": {"input": 100, "output": 40,
+                        "cache": {"read": 10, "write": 0}},
+            "time": {"created": 1700000000000, "completed": 1700000060000},
+        },
+        "messages": [
+            {
+                "id": "msg_user",
+                "type": "user",
+                "text": "Please read big.txt and summarize it.",
+                "time": {"created": 1700000000000},
+                "files": [
+                    {"name": "brief.txt", "mime": "text/plain",
+                     "data": "aGVsbG8=", "source": {"uri": "file:///tmp/brief.txt"}},
+                ],
+            },
+            {
+                "id": "msg_asst",
+                "type": "assistant",
+                "agent": "build",
+                "model": {"id": "test/model", "providerID": "test"},
+                "cost": 0,
+                "tokens": {"input": 100, "output": 40, "reasoning": 15,
+                            "cache": {"read": 10, "write": 0}},
+                "time": {"created": 1700000001000, "completed": 1700000005000},
+                "content": [
+                    {"type": "reasoning", "text": "I should read the file first.",
+                     "time": {"created": 1700000001000, "completed": 1700000001500}},
+                    {
+                        "type": "tool", "name": "read",
+                        "state": {"status": "completed",
+                                   "input": {"path": "/tmp/selftest/big.txt"},
+                                   "content": "x" * 5000},
+                        "time": {"created": 1700000001500, "completed": 1700000002500},
+                    },
+                    # Unknown part type: must be preserved, not crash.
+                    {"type": "hologram", "payload": {"hello": "world"}},
+                    # Part missing type but has tool-ish shape.
+                    {"name": "shell",
+                     "state": {"status": "error", "input": {"command": "cat missing.txt"},
+                                "error": "No such file: missing.txt"}},
+                    {"type": "text", "text": "I could not read the file."},
+                ],
+            },
+            # Missing many fields on purpose.
+            {"type": "assistant", "content": [{"type": "text", "text": "recovered"}]},
+            {"type": "idle", "outcome": "stop"},
+        ],
+    }
+
+
+def selftest() -> int:
+    tmp = tempfile.mkdtemp(prefix="opencode_selftest_")
+    src = os.path.join(tmp, "export.json")
+    write_json(src, make_selftest_export())
+    out = os.path.join(tmp, "out")
+    failures = []
+
+    def check(cond: bool, label: str) -> None:
+        print(("PASS " if cond else "FAIL ") + label)
+        if not cond:
+            failures.append(label)
+
+    stats = run(src, out, max_chars=120, quiet=True)
+    events_path = os.path.join(out, "events.jsonl")
+    check(os.path.isfile(events_path), "events.jsonl written")
+    check(os.path.isfile(os.path.join(out, "timeline.md")), "timeline.md written")
+    check(os.path.isfile(os.path.join(out, "stats.json")), "stats.json written")
+    check(os.path.isfile(os.path.join(out, "report.md")), "report.md written")
+    check(os.path.isdir(os.path.join(out, "blobs")), "blobs/ written")
+
+    with open(events_path, encoding="utf-8") as fh:
+        evs = [json.loads(line) for line in fh]
+    check(any(e.get("event_type") == "unrecognized" for e in evs),
+          "unknown part type preserved as unrecognized event")
+    check(stats["counts"]["errors"] >= 1, "tool error detected")
+    check(stats["counts"]["unrecognized_parts"] >= 1, "unrecognized part counted")
+    unknown = [e for e in evs if e.get("event_type") == "unrecognized"]
+    check(all(len(e.get("output", "")) < 400 for e in unknown),
+          "unrecognized part output is truncated")
+    check(all(len(e.get("output", "") or "") < 500 for e in evs),
+          "no event output exceeds bounded size")
+    # The part missing `type` but tool-shaped should be classified as tool.
+    fallback_tool = [e for e in evs if e.get("tool_name") == "shell"]
+    check(bool(fallback_tool), "type-less tool part classified as tool")
+    # Missing-field message must still produce an event (no crash).
+    check(len(stats["malformed_messages"]) == 0, "no message marked malformed in selftest")
+    check(stats["counts"]["events"] >= 6, "all parts flattened to events")
+    check(stats["tokens"]["computed_total"] > 0, "tokens computed from messages")
+
+    print()
+    if failures:
+        print(f"SELFTEST FAILED ({len(failures)}): {failures}")
+        print(f"artifacts kept at {out}")
+        return 1
+    print("SELFTEST PASSED")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Parse an exported OpenCode session into bounded artifacts.")
+    ap.add_argument("session", nargs="?", help="session export JSON file")
+    ap.add_argument("-o", "--out", default="out", help="output directory (default: out)")
+    ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
+                    help=f"max chars per bounded preview (default {DEFAULT_MAX_CHARS})")
+    ap.add_argument("--probe", action="store_true",
+                    help="print export structure only, then exit")
+    ap.add_argument("--skill-dir", default=None,
+                    help="optional skill directory for skill-aware analysis")
+    ap.add_argument("--no-redact", action="store_true",
+                    help="disable secret redaction in summaries")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run synthetic self test and exit")
+    ap.add_argument("--quiet", action="store_true", help="suppress progress output")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+
+    if not args.session:
+        ap.error("a session JSON path is required (or use --selftest)")
+
+    if not os.path.isfile(args.session):
+        print(f"error: not found: {args.session}", file=sys.stderr)
+        return 2
+
+    if args.probe:
+        probe_export(args.session, max_chars=min(args.max_chars, 200))
+        return 0
+
+    if args.skill_dir and not os.path.isdir(args.skill_dir):
+        print(f"warning: skill dir not found: {args.skill_dir}", file=sys.stderr)
+
+    try:
+        run(args.session, args.out, max_chars=args.max_chars,
+            skill_dir=args.skill_dir, do_redact=not args.no_redact,
+            quiet=args.quiet)
+    except Exception as exc:
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

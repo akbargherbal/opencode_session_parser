@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.mid
+*.midi
+*.wav
+*.mp3
+*.flac
+node_modules/
+.venv/
+
+
+local_workspace
