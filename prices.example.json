@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "updated": "YYYY-MM-DD",
+  "unit": "usd_per_1m_tokens",
+  "reasoning_policy": "as_output",
+  "models": {
+    "opencode/deepseek-v4.1-flash-free": {
+      "input": null,
+      "output": null,
+      "cache_read": null,
+      "cache_write": null
+    }
+  },
+  "aliases": {}
+}

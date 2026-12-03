@@ -20,6 +20,9 @@ python3 parse_opencode_session.py session.json -o out
 python3 parse_opencode_session.py session.json -o out \
     --skill-dir ./skills/my-skill
 
+# Estimate cost with a price table (see prices.example.json)
+python3 parse_opencode_session.py session.json -o out --pricing prices.json
+
 # Inspect structure only, write nothing
 python3 parse_opencode_session.py session.json --probe
 
@@ -50,12 +53,14 @@ regenerates the numbers-only expectations file for different samples.
 |---|---|
 | `timeline.md` | Event-by-event narrative grouped into phases; bounded previews |
 | `events.jsonl` | One JSON object per event (one line each) |
-| `stats.json` | Counts, tokens, cost, timing, phases, detectors, skill analysis |
+| `stats.json` | Counts, tokens, recorded and estimated cost, timing, phases, detectors, skill analysis |
 | `report.md` | Generic automated report answering seven analysis questions |
 | `blobs/*.txt` | Full command/input/output/error for selected important events |
 
 `events.jsonl` is the main file for scripting. Every other artifact cites the
-same stable 0-based `index` values.
+same stable 0-based `index` values. See
+[`docs/PARSER_README.md`](docs/PARSER_README.md) for the full field reference,
+including the pricing file schema and cost estimation.
 
 ## What counts as an event
 
@@ -85,6 +90,8 @@ sums work; they are not duplicated usage.
 | `--max-chars` | `400` | max characters per bounded preview |
 | `--probe` | off | print structure and exit |
 | `--skill-dir` | none | enable skill-aware detectors |
+| `--pricing` | `prices.json` if present | price table for cost estimation |
+| `--reasoning-policy` | file value (`as_output`) | override how reasoning tokens are billed |
 | `--no-redact` | off | disable secret redaction |
 | `--selftest` | off | run the built-in synthetic test |
 | `--quiet` | off | suppress progress output |

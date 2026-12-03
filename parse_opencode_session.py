@@ -34,6 +34,11 @@ from typing import Any, Iterable, Optional
 SCRIPT_VERSION = "1.0.0"
 DEFAULT_MAX_CHARS = 400
 
+ASSISTANT_ROLES = ("assistant", "ai", "model")
+REASONING_POLICIES = ("as_output", "included_in_output")
+PRICE_UNIT = "usd_per_1m_tokens"
+CHARS_PER_TOKEN = 4  # Phase 2: rough context-size estimate for tool outputs
+
 # ---------------------------------------------------------------------------
 # small utilities
 # ---------------------------------------------------------------------------
@@ -379,6 +384,367 @@ def normalize_tokens(tokens: Any) -> dict:
 def tokens_total(t: dict) -> int:
     return sum(int(t.get(k) or 0) for k in
                ("input", "output", "reasoning", "cache_read", "cache_write"))
+
+
+# ---------------------------------------------------------------------------
+# pricing and cost estimation (Phase 1)
+# ---------------------------------------------------------------------------
+
+_PRICE_FIELDS = ("input", "output", "cache_read", "cache_write")
+_COST_FIELDS = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+
+def _model_suffix_stripped(value: str) -> str:
+    """Strip a trailing date or ``-latest`` suffix from a model id."""
+    stripped = re.sub(r"[-@:]latest$", "", value, flags=re.I)
+    stripped = re.sub(
+        r"[-@](?:v?\d{4}[-.]?\d{2}[-.]?\d{2}|\d{8})$", "", stripped)
+    return stripped
+
+
+def load_pricing(path: str) -> dict:
+    """Load and validate a pricing file.  Raises ``ValueError`` when malformed."""
+    if not os.path.isfile(path):
+        raise ValueError(f"pricing file not found: {path}")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"pricing file is not valid JSON: {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"cannot read pricing file: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("pricing file must contain a JSON object")
+    schema = data.get("schema")
+    if schema != 1:
+        raise ValueError(
+            f"pricing file schema must be 1 (got {schema!r})")
+    unit = data.get("unit")
+    if unit != PRICE_UNIT:
+        raise ValueError(
+            f"pricing file unit must be {PRICE_UNIT!r} (got {unit!r})")
+    models_raw = data.get("models", {})
+    if not isinstance(models_raw, dict):
+        raise ValueError("pricing file 'models' must be an object")
+    models: dict[str, dict] = {}
+    for key, entry in models_raw.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"price entry for {key!r} must be an object")
+        norm: dict[str, Optional[float]] = {}
+        for field in _PRICE_FIELDS:
+            value = entry.get(field)
+            if value is None:
+                norm[field] = None
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"price for {key!r}.{field} must be a number or null "
+                    f"(got {value!r})")
+            if value < 0:
+                raise ValueError(
+                    f"price for {key!r}.{field} must not be negative")
+            norm[field] = float(value)
+        models[str(key)] = norm
+    aliases_raw = data.get("aliases") or {}
+    if not isinstance(aliases_raw, dict):
+        raise ValueError("pricing file 'aliases' must be an object")
+    aliases = {str(k): str(v) for k, v in aliases_raw.items()}
+    policy = data.get("reasoning_policy") or "as_output"
+    if policy not in REASONING_POLICIES:
+        raise ValueError(
+            f"reasoning_policy must be one of {REASONING_POLICIES} "
+            f"(got {policy!r})")
+    placeholder = (not models) or all(
+        all(value is None for value in entry.values())
+        for entry in models.values())
+    if placeholder:
+        print("warning: pricing file is still a placeholder (all prices null)",
+              file=sys.stderr)
+    return {
+        "schema": 1,
+        "updated": data.get("updated"),
+        "unit": unit,
+        "reasoning_policy": policy,
+        "models": models,
+        "aliases": aliases,
+        "file": path,
+        "placeholder": placeholder,
+    }
+
+
+def _lookup_price(models: dict, aliases: dict, key: str) -> tuple[Optional[dict], str]:
+    if key in models:
+        return models[key], key
+    target = aliases.get(key)
+    if target and target in models:
+        return models[target], f"alias:{key}"
+    return None, ""
+
+
+def resolve_price(pricing: dict, model: Any) -> tuple[Optional[dict], str]:
+    """Resolve a model to a price entry.
+
+    Resolution order: exact ``providerID/id``, exact ``id``, aliases, then the
+    same keys with a trailing date or ``-latest`` suffix stripped.
+    """
+    pricing = pricing or {}
+    models = pricing.get("models") or {}
+    aliases = pricing.get("aliases") or {}
+    model = model if isinstance(model, dict) else {}
+    mid = str(model.get("id")) if model.get("id") else ""
+    provider = str(model.get("providerID")) if model.get("providerID") else ""
+    keys: list[tuple[str, str]] = []
+    if mid and provider:
+        keys.append((f"{provider}/{mid}", "provider/id"))
+    if mid:
+        keys.append((mid, "id"))
+    for key, label in keys:
+        price, via = _lookup_price(models, aliases, key)
+        if price is not None:
+            matched = via if via.startswith("alias:") else label
+            return dict(price), matched
+    for key, label in keys:
+        stripped = _model_suffix_stripped(key)
+        if stripped and stripped != key:
+            price, via = _lookup_price(models, aliases, stripped)
+            if price is not None:
+                matched = via if via.startswith("alias:") else f"{label}-stripped"
+                return dict(price), matched
+    return None, "unpriced"
+
+
+def price_is_usable(price: Optional[dict]) -> bool:
+    """A price can be used only when both input and output are set."""
+    return bool(price) and price.get("input") is not None \
+        and price.get("output") is not None
+
+
+def estimate_cost_parts(tokens: dict, price: dict,
+                        reasoning_policy: str = "as_output") -> dict:
+    """Return USD cost per token category (unrounded)."""
+    price = price or {}
+    tokens = tokens or {}
+
+    def num(key: str) -> int:
+        try:
+            return int(tokens.get(key) or 0)
+        except Exception:
+            return 0
+
+    input_price = float(price.get("input") or 0)
+    output_price = float(price.get("output") or 0)
+    cache_read_price = price.get("cache_read")
+    cache_write_price = price.get("cache_write")
+    cache_read_price = input_price if cache_read_price is None else float(cache_read_price)
+    cache_write_price = input_price if cache_write_price is None else float(cache_write_price)
+    reasoning_tokens = num("reasoning")
+    reasoning_cost = (reasoning_tokens * output_price / 1e6
+                      if reasoning_policy == "as_output" else 0.0)
+    return {
+        "input": num("input") * input_price / 1e6,
+        "output": num("output") * output_price / 1e6,
+        "reasoning": reasoning_cost,
+        "cache_read": num("cache_read") * cache_read_price / 1e6,
+        "cache_write": num("cache_write") * cache_write_price / 1e6,
+    }
+
+
+def estimate_cost(tokens: dict, price: dict,
+                  reasoning_policy: str = "as_output") -> float:
+    """Estimate USD cost for one token bundle.  Unrounded."""
+    return sum(estimate_cost_parts(tokens, price, reasoning_policy).values())
+
+
+def _empty_pricing_context() -> dict:
+    return {
+        "supplied": False,
+        "file": None,
+        "updated": None,
+        "reasoning_policy": None,
+        "placeholder": None,
+        "unpriced_models": [],
+        "assumptions": [],
+        "estimated_total": None,
+        "priced_messages": 0,
+        "skipped_messages": 0,
+        "by_model": {},
+        "by_agent": {},
+        "by_category": {},
+        "calibration": {
+            "messages_compared": 0,
+            "mean_abs_pct_drift": None,
+            "worst": [],
+            "hint": "",
+        },
+        "cache": {"hit_ratio": 0.0, "savings_usd": None},
+    }
+
+
+def apply_pricing(message_records: list[dict], events: list[dict],
+                  pricing: Optional[dict],
+                  reasoning_policy: Optional[str] = None) -> dict:
+    """Post-pass that adds ``est_cost`` fields to messages and events.
+
+    Never sum ``est_cost_message`` over events: it is copied from the message
+    and repeated on every event of that message (the same trap as token fields).
+    """
+    ctx = _empty_pricing_context()
+    for mrec in message_records:
+        mrec["est_cost"] = None
+        mrec["est_cost_parts"] = None
+        mrec["price_matched_via"] = "unpriced"
+    for ev in events:
+        ev["est_cost_message"] = None
+
+    policy = reasoning_policy or (
+        (pricing or {}).get("reasoning_policy") or "as_output")
+    assistant = [m for m in message_records
+                 if m.get("role") in ASSISTANT_ROLES]
+
+    if not pricing:
+        # Cache hit ratio is meaningful without prices; savings is not.
+        total_input = sum(int(m["tokens"].get("input") or 0) for m in assistant)
+        total_read = sum(int(m["tokens"].get("cache_read") or 0) for m in assistant)
+        total_write = sum(int(m["tokens"].get("cache_write") or 0) for m in assistant)
+        denom = total_input + total_read + total_write
+        ctx["cache"] = {
+            "hit_ratio": (total_read / denom) if denom else 0.0,
+            "savings_usd": None,
+        }
+        ctx["cache_messages"] = len(assistant)
+        return ctx
+
+    ctx.update({
+        "supplied": True,
+        "file": pricing.get("file"),
+        "updated": pricing.get("updated"),
+        "reasoning_policy": policy,
+        "placeholder": bool(pricing.get("placeholder")),
+    })
+
+    unpriced_models: set[str] = set()
+    assumptions: list[dict] = []
+    assumption_keys: set[tuple] = set()
+    by_model: dict[str, dict] = {}
+    by_agent: dict[str, dict] = {}
+    by_category = {field: 0.0 for field in _COST_FIELDS}
+    estimated_total = 0.0
+    priced_messages = 0
+    skipped = 0
+    savings = 0.0
+    cache_input = cache_read = cache_write = 0
+
+    for mrec in assistant:
+        tokens = mrec.get("tokens") or {}
+        model = mrec.get("model") if isinstance(mrec.get("model"), dict) else {}
+        mid = str(model.get("id")) if model.get("id") else "unknown"
+        price, via = resolve_price(pricing, model)
+        mrec["price_matched_via"] = via
+        if not price_is_usable(price):
+            unpriced_models.add(mid)
+            skipped += 1
+            continue
+        parts = estimate_cost_parts(tokens, price, policy)
+        total = sum(parts.values())
+        mrec["est_cost"] = total
+        mrec["est_cost_parts"] = parts
+        priced_messages += 1
+        estimated_total += total
+        for idx in mrec.get("event_indices") or []:
+            if 0 <= idx < len(events):
+                events[idx]["est_cost_message"] = total
+
+        for field in _COST_FIELDS:
+            by_category[field] += parts.get(field) or 0.0
+
+        if price.get("cache_read") is None:
+            key = (mid, "cache_read")
+            if key not in assumption_keys:
+                assumption_keys.add(key)
+                assumptions.append({"model": mid, "field": "cache_read",
+                                    "fallback": "input"})
+        if price.get("cache_write") is None:
+            key = (mid, "cache_write")
+            if key not in assumption_keys:
+                assumption_keys.add(key)
+                assumptions.append({"model": mid, "field": "cache_write",
+                                    "fallback": "input"})
+
+        tokens_copy = {k: int(tokens.get(k) or 0) for k in
+                       ("input", "output", "reasoning",
+                        "cache_read", "cache_write")}
+        entry = by_model.setdefault(mid, {
+            "messages": 0,
+            "tokens": {k: 0 for k in tokens_copy},
+            "est_cost": 0.0,
+            "price_matched_via": via,
+        })
+        entry["messages"] += 1
+        for key in tokens_copy:
+            entry["tokens"][key] += tokens_copy[key]
+        entry["est_cost"] += total
+
+        agent = str(mrec.get("agent") or "unknown")
+        aentry = by_agent.setdefault(agent, {"messages": 0, "est_cost": 0.0})
+        aentry["messages"] += 1
+        aentry["est_cost"] += total
+
+        cr = int(tokens.get("cache_read") or 0)
+        cache_input += int(tokens.get("input") or 0)
+        cache_read += cr
+        cache_write += int(tokens.get("cache_write") or 0)
+        cr_price = price.get("cache_read")
+        cr_price = float(price["input"]) if cr_price is None else float(cr_price)
+        savings += cr * (float(price["input"]) - cr_price) / 1e6
+
+    # Calibration against recorded costs (only where the export has a cost).
+    compared = []
+    for mrec in assistant:
+        recorded = mrec.get("cost")
+        estimated = mrec.get("est_cost")
+        if not isinstance(recorded, (int, float)) or recorded <= 0:
+            continue
+        if estimated is None:
+            continue
+        drift = abs(float(estimated) - float(recorded)) / float(recorded)
+        compared.append({
+            "message_index": mrec["message_index"],
+            "recorded": float(recorded),
+            "estimated": float(estimated),
+            "drift_pct": drift,
+        })
+    worst = sorted(compared, key=lambda x: x["drift_pct"], reverse=True)[:3]
+    mean_drift = (sum(x["drift_pct"] for x in compared) / len(compared)
+                  if compared else None)
+    hint = ""
+    if mean_drift is not None and mean_drift > 0.15:
+        hint = ("estimated costs drift from recorded costs; the "
+                "reasoning_policy setting may be wrong")
+    calibration = {
+        "messages_compared": len(compared),
+        "mean_abs_pct_drift": mean_drift,
+        "worst": worst,
+        "hint": hint,
+    }
+
+    denom = cache_input + cache_read + cache_write
+    ctx.update({
+        "unpriced_models": sorted(unpriced_models),
+        "assumptions": assumptions,
+        "estimated_total": estimated_total,
+        "priced_messages": priced_messages,
+        "skipped_messages": skipped,
+        "by_model": by_model,
+        "by_agent": by_agent,
+        "by_category": by_category,
+        "calibration": calibration,
+        "cache": {
+            "hit_ratio": (cache_read / denom) if denom else 0.0,
+            "savings_usd": savings,
+        },
+        "cache_messages": len(assistant),
+    })
+    return ctx
 
 
 def tool_status(part: dict, state: dict) -> str:
@@ -1731,7 +2097,8 @@ def build_stats(info: dict, fmt: dict, parsed: dict, reads: list[dict],
                 writes: list[dict], shells: list[dict], loops: list[dict],
                 retries: list[dict], large: list[dict], top_msgs: list[dict],
                 skill_analysis: Optional[dict], phases: list[dict],
-                phase_stats_list: list[dict]) -> dict:
+                phase_stats_list: list[dict],
+                pricing_ctx: Optional[dict] = None) -> dict:
     events = parsed["events"]
     messages = parsed["message_records"]
     session_tokens = normalize_tokens(info.get("tokens") if isinstance(info, dict) else None)
@@ -1753,6 +2120,54 @@ def build_stats(info: dict, fmt: dict, parsed: dict, reads: list[dict],
     tool_durations = [e["duration_ms"] for e in events
                       if e.get("event_type") == "tool" and e.get("duration_ms")]
     msg_durations = [m["duration_ms"] for m in messages if m.get("duration_ms")]
+
+    pricing_ctx = pricing_ctx or _empty_pricing_context()
+    recorded_total = round(sum(costs), 6)
+    by_phase: dict[str, float] = {}
+    for p in phase_stats_list:
+        p["est_cost_assigned"] = 0.0
+        by_phase.setdefault(p.get("name"), 0.0)
+    for mrec in messages:
+        estimated = mrec.get("est_cost")
+        if estimated is None:
+            continue
+        first_event = (mrec.get("event_indices") or [None])[0]
+        phase_name = None
+        if first_event is not None:
+            for p in phases:
+                if p["start_event"] <= first_event < p["end_event_exclusive"]:
+                    phase_name = p["name"]
+                    break
+        if phase_name is None:
+            by_phase["unassigned"] = by_phase.get("unassigned", 0.0) + estimated
+            continue
+        by_phase[phase_name] = by_phase.get(phase_name, 0.0) + estimated
+        for p in phase_stats_list:
+            if p.get("name") == phase_name:
+                p["est_cost_assigned"] += estimated
+    cost_block = {
+        "total": recorded_total,
+        "nonzero_messages": sum(1 for c in costs if c),
+        "recorded_total": recorded_total,
+        "estimated_total": pricing_ctx.get("estimated_total"),
+        "pricing": {
+            "supplied": bool(pricing_ctx.get("supplied")),
+            "file": pricing_ctx.get("file"),
+            "updated": pricing_ctx.get("updated"),
+            "reasoning_policy": pricing_ctx.get("reasoning_policy"),
+            "placeholder": pricing_ctx.get("placeholder"),
+            "unpriced_models": pricing_ctx.get("unpriced_models") or [],
+            "assumptions": pricing_ctx.get("assumptions") or [],
+        },
+        "priced_messages": pricing_ctx.get("priced_messages") or 0,
+        "skipped_messages": pricing_ctx.get("skipped_messages") or 0,
+        "by_model": pricing_ctx.get("by_model") or {},
+        "by_agent": pricing_ctx.get("by_agent") or {},
+        "by_category": pricing_ctx.get("by_category") or {},
+        "by_phase": by_phase,
+        "calibration": pricing_ctx.get("calibration") or
+        _empty_pricing_context()["calibration"],
+    }
 
     return {
         "parser_version": SCRIPT_VERSION,
@@ -1794,10 +2209,9 @@ def build_stats(info: dict, fmt: dict, parsed: dict, reads: list[dict],
                 computed_tokens["reasoning"] /
                 max(1, computed_tokens["output"] + computed_tokens["reasoning"]), 4),
         },
-        "cost": {
-            "total": round(sum(costs), 6),
-            "nonzero_messages": sum(1 for c in costs if c),
-        },
+        "cost": cost_block,
+        "cache": pricing_ctx.get("cache") or {"hit_ratio": 0.0,
+                                              "savings_usd": None},
         "timing": {
             "wall_clock_ms": wall_ms,
             "wall_clock_human": fmt_duration(wall_ms),
@@ -1920,6 +2334,15 @@ def _cell(value: Any, limit: int = 80) -> str:
     return text.replace("|", "\\|")
 
 
+def _fmt_usd(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    try:
+        return f"${float(value):.6f}"
+    except Exception:
+        return str(value)
+
+
 def build_report(stats: dict, events: list[dict], phases: list[dict],
                  phase_stats_list: list[dict], blobs: list[dict]) -> str:
     counts = stats["counts"]
@@ -1942,6 +2365,8 @@ def build_report(stats: dict, events: list[dict], phases: list[dict],
              f"reasoning {human_int(tokens['computed_from_messages']['reasoning'])}, "
              f"cache-read {human_int(tokens['computed_from_messages']['cache_read'])})")
     L.append(f"- Cost recorded: {stats['cost']['total']}")
+    if stats["cost"].get("estimated_total") is not None:
+        L.append(f"- Cost estimated: {_fmt_usd(stats['cost']['estimated_total'])}")
     L.append(f"- Wall clock: {timing['wall_clock_human'] or 'unknown'}")
     L.append("")
 
@@ -2049,6 +2474,87 @@ def build_report(stats: dict, events: list[dict], phases: list[dict],
                  f"{human_int(t['cache_read'])} | {human_int(m['tool_output_chars'])} |")
     L.append("")
 
+    cost = stats.get("cost") or {}
+    pricing = cost.get("pricing") or {}
+    cache = stats.get("cache") or {}
+    if not pricing.get("supplied"):
+        L.append("_No pricing supplied; cost estimation skipped. Pass "
+                 "`--pricing PATH` (see `prices.example.json`) to estimate cost._")
+        L.append("")
+    else:
+        L.append("Recorded vs estimated cost:")
+        L.append("")
+        L.append("| Metric | Value |")
+        L.append("|---|---|")
+        L.append(f"| recorded total | {_fmt_usd(cost.get('recorded_total', cost.get('total')))} |")
+        L.append(f"| estimated total | {_fmt_usd(cost.get('estimated_total'))} |")
+        L.append(f"| messages priced | {cost.get('priced_messages', 0)} |")
+        L.append(f"| messages skipped (unpriced) | {cost.get('skipped_messages', 0)} |")
+        L.append(f"| reasoning policy | `{pricing.get('reasoning_policy')}` |")
+        if pricing.get("placeholder"):
+            L.append("| note | price file is still a placeholder (all prices null) |")
+        L.append("")
+
+        by_model = sorted((cost.get("by_model") or {}).items(),
+                          key=lambda kv: kv[1].get("est_cost") or 0, reverse=True)
+        if by_model:
+            L.append("Estimated cost by model (top 10):")
+            L.append("")
+            L.append("| Model | Messages | Estimated | Matched via |")
+            L.append("|---|---|---|---|")
+            for model_id, entry in by_model[:10]:
+                L.append(f"| `{_cell(model_id, 60)}` | {entry.get('messages', 0)} | "
+                         f"{_fmt_usd(entry.get('est_cost'))} | "
+                         f"`{_cell(entry.get('price_matched_via'), 40)}` |")
+            L.append("")
+
+        by_category = cost.get("by_category") or {}
+        if by_category:
+            L.append("Estimated cost by token category:")
+            L.append("")
+            L.append("| Category | Estimated |")
+            L.append("|---|---|")
+            for key in _COST_FIELDS:
+                L.append(f"| {key} | {_fmt_usd(by_category.get(key))} |")
+            L.append("")
+
+        by_phase = cost.get("by_phase") or {}
+        if by_phase:
+            L.append("Estimated cost by phase (each message assigned once; the "
+                     "legacy phase `tokens`/`cost` fields overlap):")
+            L.append("")
+            L.append("| Phase | Estimated |")
+            L.append("|---|---|")
+            for name in sorted(by_phase):
+                L.append(f"| {_cell(name, 40)} | {_fmt_usd(by_phase[name])} |")
+            L.append("")
+
+        L.append(f"- Cache hit ratio: {cache.get('hit_ratio', 0.0):.4f}")
+        L.append(f"- Cache savings: {_fmt_usd(cache.get('savings_usd'))}")
+        cal = cost.get("calibration") or {}
+        if cal.get("messages_compared"):
+            L.append(f"- Calibration: compared {cal['messages_compared']} recorded-cost "
+                     f"messages, mean absolute drift "
+                     f"{cal['mean_abs_pct_drift']:.2%}.")
+            for worst in cal.get("worst") or []:
+                L.append(f"  - message [{worst['message_index']}]: recorded "
+                         f"{_fmt_usd(worst['recorded'])}, estimated "
+                         f"{_fmt_usd(worst['estimated'])} "
+                         f"({worst['drift_pct']:.2%} drift)")
+            if cal.get("hint"):
+                L.append(f"  - {cal['hint']}.")
+        else:
+            L.append("- Calibration: no recorded costs to compare against.")
+        if pricing.get("unpriced_models"):
+            L.append("- Unpriced models (excluded from the estimate): " +
+                     ", ".join(f"`{_cell(m, 60)}`"
+                               for m in pricing["unpriced_models"][:10]))
+        if pricing.get("assumptions"):
+            L.append("- Price assumptions: " + "; ".join(
+                f"{a.get('model')} {a.get('field')} -> {a.get('fallback')}"
+                for a in pricing["assumptions"][:10]))
+        L.append("")
+
     L.append("## 5. Friction and failures")
     L.append("")
     L.append(f"- Recorded errors: {len(stats.get('errors') or [])}")
@@ -2110,12 +2616,24 @@ def build_report(stats: dict, events: list[dict], phases: list[dict],
 
 def run(path: str, out_dir: str, max_chars: int = DEFAULT_MAX_CHARS,
         skill_dir: Optional[str] = None, do_redact: bool = True,
-        quiet: bool = False) -> dict:
+        quiet: bool = False, pricing_path: Optional[str] = None,
+        reasoning_policy: Optional[str] = None) -> dict:
     os.makedirs(out_dir, exist_ok=True)
     info, messages, fmt = load_export(path)
     parsed = parse_session(info, messages, fmt, path, max_chars, do_redact)
     events = parsed["events"]
     full_store = parsed["full_store"]
+
+    pricing = None
+    if pricing_path is None:
+        default_pricing = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "prices.json")
+        if os.path.isfile(default_pricing):
+            pricing_path = default_pricing
+    if pricing_path:
+        pricing = load_pricing(pricing_path)
+    pricing_ctx = apply_pricing(parsed["message_records"], events, pricing,
+                                reasoning_policy)
 
     reads, writes = detect_files(events, full_store)
     shells = detect_shell_commands(events, full_store)
@@ -2136,7 +2654,8 @@ def run(path: str, out_dir: str, max_chars: int = DEFAULT_MAX_CHARS,
     blob_manifest = write_blobs(out_dir, full_store, blobs)
 
     stats = build_stats(info, fmt, parsed, reads, writes, shells, loops, retries,
-                        large, top_msgs, skill_analysis, phases, pstats)
+                        large, top_msgs, skill_analysis, phases, pstats,
+                        pricing_ctx=pricing_ctx)
     stats["blobs"] = blob_manifest
     stats["phases"] = pstats
 
@@ -2283,6 +2802,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="print export structure only, then exit")
     ap.add_argument("--skill-dir", default=None,
                     help="optional skill directory for skill-aware analysis")
+    ap.add_argument("--pricing", default=None, metavar="PATH",
+                    help="price table JSON (default: prices.json next to the "
+                         "script, if present); see prices.example.json")
+    ap.add_argument("--reasoning-policy",
+                    choices=list(REASONING_POLICIES), default=None,
+                    help="override the price file's reasoning_policy: as_output "
+                         "bills reasoning at the output rate; "
+                         "included_in_output does not")
     ap.add_argument("--no-redact", action="store_true",
                     help="disable secret redaction in summaries")
     ap.add_argument("--selftest", action="store_true",
@@ -2310,7 +2837,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         run(args.session, args.out, max_chars=args.max_chars,
             skill_dir=args.skill_dir, do_redact=not args.no_redact,
-            quiet=args.quiet)
+            quiet=args.quiet, pricing_path=args.pricing,
+            reasoning_policy=args.reasoning_policy)
     except Exception as exc:
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
         traceback.print_exc()
